@@ -399,6 +399,7 @@ export default function App() {
               <VideoInspector
                 video={analyzedVideo}
                 onDownloadComplete={handleDownloadComplete}
+                onTryFacebookSample={() => handleSampleClick(SAMPLE_URLS.facebook, 'facebook')}
               />
             </div>
           )}

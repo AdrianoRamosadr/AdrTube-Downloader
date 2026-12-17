@@ -14,6 +14,7 @@ import type { AnalyzedVideo, FormatMode, VideoFormatOption } from '../types';
 interface VideoInspectorProps {
   video: AnalyzedVideo;
   onDownloadComplete: (video: AnalyzedVideo, format: VideoFormatOption) => void;
+  onTryFacebookSample: () => void;
 }
 
 function formatBytes(bytes: number | null): string {
@@ -36,9 +37,14 @@ function formatViews(views: number | null): string | null {
   return `${views} visualizações`;
 }
 
-export function VideoInspector({ video, onDownloadComplete }: VideoInspectorProps) {
+export function VideoInspector({
+  video,
+  onDownloadComplete,
+  onTryFacebookSample,
+}: VideoInspectorProps) {
   const [mode, setMode] = useState<FormatMode>('video');
   const [thumbFailed, setThumbFailed] = useState(false);
+  const [showVercelGuide, setShowVercelGuide] = useState(false);
   const [activeDownloadId, setActiveDownloadId] = useState<string | null>(null);
   const [progressInfo, setProgressInfo] = useState<{
     loadedBytes: number;
@@ -64,20 +70,40 @@ export function VideoInspector({ video, onDownloadComplete }: VideoInspectorProp
     setProgressInfo({ loadedBytes: 0, totalBytes: format.filesizeBytes, phase: 'preparing' });
 
     try {
-      const params = new URLSearchParams({
-        url: video.webpageUrl,
-        mode: format.mode,
-        selector: format.qualitySelector,
-        ext: format.ext,
-        title: video.title,
-      });
-      if (format.bitrate) {
-        params.set('bitrate', format.bitrate);
+      let response: Response | null = null;
+
+      if (format.directUrl) {
+        try {
+          const directResp = await fetch(format.directUrl, {
+            signal: controller.signal,
+          });
+          if (directResp.ok && directResp.body) {
+            response = directResp;
+          }
+        } catch (directErr) {
+          if (directErr instanceof DOMException && directErr.name === 'AbortError') {
+            throw directErr;
+          }
+          // Fall back to backend /api/download if direct CDN request is blocked
+        }
       }
 
-      const response = await fetch(`/api/download?${params.toString()}`, {
-        signal: controller.signal,
-      });
+      if (!response) {
+        const params = new URLSearchParams({
+          url: video.webpageUrl,
+          mode: format.mode,
+          selector: format.qualitySelector,
+          ext: format.ext,
+          title: video.title,
+        });
+        if (format.bitrate) {
+          params.set('bitrate', format.bitrate);
+        }
+
+        response = await fetch(`/api/download?${params.toString()}`, {
+          signal: controller.signal,
+        });
+      }
 
       if (!response.ok) {
         let errMessage = 'Não foi possível concluir o download deste formato.';
@@ -269,16 +295,50 @@ export function VideoInspector({ video, onDownloadComplete }: VideoInspectorProp
               <div className="mt-5 rounded-lg border border-amber-500/30 bg-amber-500/10 p-5">
                 <div className="flex items-start gap-3">
                   <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
-                  <div className="space-y-2.5 text-sm">
+                  <div className="space-y-3 text-sm w-full">
                     <p className="font-semibold text-amber-200">
-                      Download direto do YouTube indisponível neste servidor em nuvem
+                      Download direto do YouTube bloqueado pelo servidor em nuvem
                     </p>
                     <p className="text-amber-100/85 leading-relaxed">
-                      {video.blockReason}
+                      {video.blockReason} Os provedores de nuvem (como a Vercel) usam IPs compartilhados que o YouTube bloqueia automaticamente sem uma sessão ou proxy residencial.
                     </p>
-                    <p className="text-xs text-amber-200/80 leading-relaxed">
-                      Você não precisa de nenhuma chave ou arquivo extra: os downloads públicos do Facebook funcionam normalmente aqui agora, e ao abrir o AdrTube Downloader localmente no seu computador os vídeos do YouTube também baixam diretamente.
-                    </p>
+
+                    <div className="flex flex-wrap items-center gap-3 pt-1">
+                      <button
+                        type="button"
+                        onClick={onTryFacebookSample}
+                        className="inline-flex items-center gap-2 rounded-lg bg-[#E11D48] px-4 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>Testar com vídeo do Facebook</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowVercelGuide((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/30 bg-black/20 px-3.5 py-2 text-xs font-medium text-amber-100 hover:bg-black/35 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <span>
+                          {showVercelGuide
+                            ? 'Ocultar instruções da Vercel'
+                            : 'Como liberar YouTube na Vercel'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {showVercelGuide && (
+                      <div className="mt-2 rounded-lg border border-white/10 bg-[#0B0C10]/80 p-4 text-xs text-[#CBD5E1] space-y-2 leading-relaxed">
+                        <p className="font-semibold text-white">
+                          Opções para liberar o YouTube na hospedagem Vercel:
+                        </p>
+                        <p>
+                          1. Em <span className="text-white font-medium">Vercel → Settings → Environment Variables</span>, adicione <span className="font-mono text-amber-200">YT_DLP_PROXY</span> (endereço de um proxy HTTP/SOCKS5 residencial) ou <span className="font-mono text-amber-200">COBALT_API_URL</span> (instância Cobalt própria) e faça redeploy.
+                        </p>
+                        <p>
+                          2. Ou baixe o repositório e rode <span className="font-mono text-white">npm install && npm run dev</span> no seu computador — em rede residencial, o YouTube funciona sem configurar variáveis extras.
+                        </p>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

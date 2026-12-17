@@ -16,6 +16,7 @@ export interface VideoFormatOption {
   needsMerge: boolean;
   qualitySelector: string;
   bitrate?: string;
+  directUrl?: string | null;
 }
 
 export interface AnalyzedVideo {

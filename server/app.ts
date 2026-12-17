@@ -121,14 +121,65 @@ function validateAndClassifyUrl(rawUrl: unknown): { url: string; platform: Platf
   return { url: parsed.toString(), platform };
 }
 
-function getCookiesArgs(): string[] {
+function getExtractorEnvArgs(): string[] {
+  const args: string[] = [];
+
+  const cookiesRaw = process.env.YT_DLP_COOKIES?.trim();
   const cookiesPath = process.env.YT_DLP_COOKIES_PATH?.trim();
-  if (!cookiesPath) return [];
-  const resolved = path.resolve(cookiesPath);
-  if (fs.existsSync(resolved)) {
-    return ['--cookies', resolved];
+
+  if (cookiesRaw) {
+    const tmpCookiesPath = path.resolve(os.tmpdir(), 'adrtube-cookies.txt');
+    try {
+      const existing = fs.existsSync(tmpCookiesPath)
+        ? fs.readFileSync(tmpCookiesPath, 'utf8')
+        : null;
+      if (existing !== cookiesRaw) {
+        fs.writeFileSync(tmpCookiesPath, cookiesRaw, { mode: 0o600 });
+      }
+      args.push('--cookies', tmpCookiesPath);
+    } catch {
+      // ignore temp write failure
+    }
+  } else if (cookiesPath) {
+    const resolved = path.resolve(cookiesPath);
+    if (fs.existsSync(resolved)) {
+      args.push('--cookies', resolved);
+    }
   }
-  return [];
+
+  const proxyRaw = process.env.YT_DLP_PROXY?.trim();
+  if (proxyRaw) {
+    try {
+      const parsedProxy = new URL(proxyRaw);
+      if (
+        parsedProxy.protocol === 'http:' ||
+        parsedProxy.protocol === 'https:' ||
+        parsedProxy.protocol === 'socks5:' ||
+        parsedProxy.protocol === 'socks4:'
+      ) {
+        args.push('--proxy', parsedProxy.toString());
+      }
+    } catch {
+      // ignore invalid proxy URL
+    }
+  }
+
+  return args;
+}
+
+function isSafeDirectCdnUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string' || rawUrl.length > 4096) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return null;
+    const h = parsed.hostname.toLowerCase();
+    if (h.endsWith('.fbcdn.net') || h.endsWith('.fbsbx.com')) {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 function formatDuration(seconds: number | null | undefined): string {
@@ -191,6 +242,7 @@ function extractYouTubeId(urlStr: string): string | null {
 interface RawYtDlpFormat {
   format_id?: string;
   ext?: string;
+  url?: string;
   width?: number;
   height?: number;
   fps?: number;
@@ -273,6 +325,7 @@ function buildCuratedFormats(
         hasAudio,
         needsMerge: !hasAudio,
         qualitySelector: hasAudio ? formatId : `${formatId}+bestaudio/best`,
+        directUrl: hasAudio ? isSafeDirectCdnUrl(f.url) : null,
       });
       continue;
     }
@@ -308,6 +361,7 @@ function buildCuratedFormats(
       qualitySelector: hasFfmpeg
         ? `bestvideo[height<=${height}]+bestaudio/best[height<=${height}]/best`
         : `best[height<=${height}][ext=mp4]/best[height<=${height}]/best`,
+      directUrl: hasAudio ? isSafeDirectCdnUrl(f.url) : null,
     });
   }
 
@@ -464,32 +518,36 @@ export function createApiApp(): Express {
 
       const binary = await ensureYtDlpBinary();
       const ffmpegPath = detectFfmpegPath();
-      const args = [
+      const baseArgs = [
         '--dump-json',
         '--no-playlist',
         '--no-warnings',
         '--no-check-certificates',
         '--js-runtimes',
         `node:${process.execPath}`,
-        ...getCookiesArgs(),
-        '--',
-        url,
+        ...getExtractorEnvArgs(),
       ];
 
-      try {
-        const { stdout } = await execFileAsync(binary, args, {
-          timeout: 30000,
-          maxBuffer: 15 * 1024 * 1024,
-        });
+      const runYtDlpInfo = async (extraArgs: string[] = []): Promise<RawYtDlpInfo> => {
+        const { stdout } = await execFileAsync(
+          binary,
+          [...baseArgs, ...extraArgs, '--', url],
+          {
+            timeout: 30000,
+            maxBuffer: 15 * 1024 * 1024,
+          }
+        );
+        return JSON.parse(stdout) as RawYtDlpInfo;
+      };
 
-        const info = JSON.parse(stdout) as RawYtDlpInfo;
+      const buildAnalyzedPayload = (info: RawYtDlpInfo): AnalyzedVideo => {
         const { videoFormats, audioFormats } = buildCuratedFormats(
           info,
           platform,
           Boolean(ffmpegPath)
         );
 
-        const payload: AnalyzedVideo = {
+        return {
           id: info.id || crypto.randomUUID(),
           platform,
           title: info.title || 'Vídeo sem título',
@@ -503,19 +561,136 @@ export function createApiApp(): Express {
           videoFormats,
           audioFormats,
         };
+      };
 
-        res.json(payload);
+      try {
+        const info = await runYtDlpInfo();
+        res.json(buildAnalyzedPayload(info));
         return;
       } catch (execErr: unknown) {
-        const errMsg =
+        let errMsg =
           execErr instanceof Error
             ? `${execErr.message} ${(execErr as { stderr?: string }).stderr || ''}`
             : String(execErr);
 
         if (platform === 'youtube' && /Sign in to confirm|bot/i.test(errMsg)) {
+          // Retry once using mobile/alternate Innertube player clients
+          try {
+            const retryInfo = await runYtDlpInfo([
+              '--extractor-args',
+              'youtube:player_client=ios,android_vr,mweb',
+            ]);
+            res.json(buildAnalyzedPayload(retryInfo));
+            return;
+          } catch (retryErr: unknown) {
+            errMsg =
+              retryErr instanceof Error
+                ? `${retryErr.message} ${(retryErr as { stderr?: string }).stderr || ''}`
+                : errMsg;
+          }
+
+          // Optional external Cobalt API fallback if configured on server
+          const cobaltUrl = process.env.COBALT_API_URL?.trim();
+          if (cobaltUrl) {
+            try {
+              const parsedCobalt = new URL(cobaltUrl);
+              if (parsedCobalt.protocol === 'https:') {
+                const cobaltHeaders: Record<string, string> = {
+                  Accept: 'application/json',
+                  'Content-Type': 'application/json',
+                };
+                if (process.env.COBALT_API_KEY?.trim()) {
+                  cobaltHeaders.Authorization = `Api-Key ${process.env.COBALT_API_KEY.trim()}`;
+                }
+
+                const [oembed, videoRes, audioRes] = await Promise.all([
+                  fetchYouTubeOEmbedFallback(url, ''),
+                  fetch(parsedCobalt.toString(), {
+                    method: 'POST',
+                    headers: cobaltHeaders,
+                    body: JSON.stringify({ url, videoQuality: '1080' }),
+                    signal: AbortSignal.timeout(15000),
+                  }),
+                  fetch(parsedCobalt.toString(), {
+                    method: 'POST',
+                    headers: cobaltHeaders,
+                    body: JSON.stringify({ url, downloadMode: 'audio', audioFormat: 'mp3' }),
+                    signal: AbortSignal.timeout(15000),
+                  }),
+                ]);
+
+                const videoJson = (await videoRes.json().catch(() => null)) as {
+                  status?: string;
+                  url?: string;
+                } | null;
+                const audioJson = (await audioRes.json().catch(() => null)) as {
+                  status?: string;
+                  url?: string;
+                } | null;
+
+                if (videoJson?.url || audioJson?.url) {
+                  res.json({
+                    id: oembed?.id || extractYouTubeId(url) || 'youtube',
+                    platform: 'youtube',
+                    title: oembed?.title || 'Vídeo do YouTube',
+                    uploader: oembed?.uploader || 'YouTube',
+                    uploaderUrl: oembed?.uploaderUrl || null,
+                    durationSeconds: null,
+                    durationFormatted: '--:--',
+                    viewCount: null,
+                    thumbnailUrl: oembed?.thumbnailUrl || null,
+                    webpageUrl: url,
+                    videoFormats: videoJson?.url
+                      ? [
+                          {
+                            id: 'cobalt-1080p',
+                            label: '1080p Full HD',
+                            resolution: '1080p',
+                            ext: 'mp4',
+                            mode: 'video',
+                            filesizeBytes: null,
+                            fps: null,
+                            vcodec: 'h264',
+                            acodec: 'aac',
+                            hasAudio: true,
+                            needsMerge: false,
+                            qualitySelector: 'best',
+                            directUrl: videoJson.url,
+                          },
+                        ]
+                      : [],
+                    audioFormats: audioJson?.url
+                      ? [
+                          {
+                            id: 'cobalt-mp3',
+                            label: 'MP3 Alta Qualidade',
+                            resolution: '320 kbps',
+                            ext: 'mp3',
+                            mode: 'audio',
+                            filesizeBytes: null,
+                            fps: null,
+                            vcodec: null,
+                            acodec: 'mp3',
+                            hasAudio: true,
+                            needsMerge: false,
+                            qualitySelector: 'bestaudio',
+                            bitrate: '320',
+                            directUrl: audioJson.url,
+                          },
+                        ]
+                      : [],
+                  } satisfies AnalyzedVideo);
+                  return;
+                }
+              }
+            } catch {
+              // Fall through to oEmbed fallback notice
+            }
+          }
+
           const fallback = await fetchYouTubeOEmbedFallback(
             url,
-            'O YouTube bloqueou temporariamente a extração direta a partir deste servidor em nuvem (verificação anti-robô). Os dados do vídeo foram carregados, mas o download direto do YouTube exige uma conexão residencial (rodando localmente no seu computador).'
+            'O YouTube bloqueou temporariamente a extração direta a partir deste servidor em nuvem (verificação anti-robô).'
           );
           if (fallback) {
             res.json(fallback);
@@ -635,7 +810,7 @@ export function createApiApp(): Express {
         '--no-check-certificates',
         '--js-runtimes',
         `node:${process.execPath}`,
-        ...getCookiesArgs(),
+        ...getExtractorEnvArgs(),
       ];
 
       if (ffmpegPath) {
