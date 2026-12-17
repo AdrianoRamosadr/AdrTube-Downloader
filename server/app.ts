@@ -10,7 +10,8 @@ import type { AnalyzedVideo, Platform, VideoFormatOption } from '../src/types.ts
 
 const execFileAsync = promisify(execFile);
 
-const YTDLP_TMP_PATH = path.resolve(os.tmpdir(), 'yt-dlp');
+const YTDLP_FILENAME = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
+const YTDLP_TMP_PATH = path.resolve(os.tmpdir(), YTDLP_FILENAME);
 
 function detectFfmpegPath(): string | undefined {
   if (fs.existsSync('/usr/bin/ffmpeg')) return '/usr/bin/ffmpeg';
@@ -43,29 +44,37 @@ function hasPython3(): boolean {
 }
 
 async function ensureYtDlpBinary(): Promise<string> {
-  const useStandaloneLinux = Boolean(process.env.VERCEL) || !hasPython3();
-  const bundledPath = path.resolve(process.cwd(), 'node_modules/youtube-dl-exec/bin/yt-dlp');
+  const isWindows = process.platform === 'win32';
+  const isMac = process.platform === 'darwin';
+  const useStandaloneLinux = !isWindows && !isMac && (Boolean(process.env.VERCEL) || !hasPython3());
+  const bundledPath = path.resolve(
+    process.cwd(),
+    `node_modules/youtube-dl-exec/bin/${YTDLP_FILENAME}`
+  );
   if (!useStandaloneLinux && fs.existsSync(bundledPath)) {
     return bundledPath;
   }
 
   if (fs.existsSync(YTDLP_TMP_PATH)) {
-    try {
-      fs.accessSync(YTDLP_TMP_PATH, fs.constants.X_OK);
-      return YTDLP_TMP_PATH;
-    } catch {
-      fs.chmodSync(YTDLP_TMP_PATH, 0o755);
-      return YTDLP_TMP_PATH;
+    if (!isWindows) {
+      try {
+        fs.accessSync(YTDLP_TMP_PATH, fs.constants.X_OK);
+      } catch {
+        fs.chmodSync(YTDLP_TMP_PATH, 0o755);
+      }
     }
+    return YTDLP_TMP_PATH;
   }
 
   if (!ytDlpInstallPromise) {
     ytDlpInstallPromise = (async () => {
-      // On Vercel Serverless (or systems without python3), use standalone yt-dlp_linux binary
-      const useStandaloneLinux = Boolean(process.env.VERCEL) || !hasPython3();
-      const downloadUrl = useStandaloneLinux
-        ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux'
-        : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
+      const downloadUrl = isWindows
+        ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
+        : isMac
+          ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos'
+          : useStandaloneLinux
+            ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux'
+            : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
 
       const response = await fetch(downloadUrl, { redirect: 'follow' });
       if (!response.ok) {
@@ -75,7 +84,9 @@ async function ensureYtDlpBinary(): Promise<string> {
       const tmpDownload = `${YTDLP_TMP_PATH}.${crypto.randomUUID()}`;
       fs.writeFileSync(tmpDownload, buffer, { mode: 0o755 });
       fs.renameSync(tmpDownload, YTDLP_TMP_PATH);
-      fs.chmodSync(YTDLP_TMP_PATH, 0o755);
+      if (!isWindows) {
+        fs.chmodSync(YTDLP_TMP_PATH, 0o755);
+      }
       return YTDLP_TMP_PATH;
     })().finally(() => {
       ytDlpInstallPromise = null;
@@ -277,6 +288,20 @@ function buildCuratedFormats(
   audioFormats: VideoFormatOption[];
 } {
   const rawFormats = Array.isArray(info.formats) ? info.formats : [];
+  const duration = info.duration ?? 0;
+  const estimateSize = (kbps: number) =>
+    duration > 0 ? Math.round((kbps * 1000 * duration) / 8) : null;
+
+  const bestAudioStream = rawFormats
+    .filter((f) => f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none'))
+    .sort((a, b) => (b.abr ?? 0) - (a.abr ?? 0))[0];
+
+  const bestAudioBytes =
+    bestAudioStream?.filesize ??
+    bestAudioStream?.filesize_approx ??
+    (bestAudioStream?.abr ? estimateSize(bestAudioStream.abr) : estimateSize(128)) ??
+    0;
+
   const videoFormats: VideoFormatOption[] = [];
   const seenHeights = new Set<number>();
 
@@ -312,13 +337,15 @@ function buildCuratedFormats(
 
       const isHd = formatId === 'hd' || height >= 720;
       const hasAudio = f.acodec !== 'none';
+      const baseBytes =
+        f.filesize ?? f.filesize_approx ?? (f.tbr ? estimateSize(f.tbr) : null);
       videoFormats.push({
         id: formatId,
         label: isHd ? 'Alta Definição (HD)' : 'Definição Padrão (SD)',
         resolution: height > 0 ? `${height}p` : isHd ? 'HD' : 'SD',
         ext: 'mp4',
         mode: 'video',
-        filesizeBytes: f.filesize ?? f.filesize_approx ?? null,
+        filesizeBytes: baseBytes,
         fps: f.fps ? Math.round(f.fps) : null,
         vcodec: f.vcodec ?? 'h264',
         acodec: f.acodec ?? 'aac',
@@ -346,13 +373,20 @@ function buildCuratedFormats(
               ? 'HD'
               : 'SD';
 
+    const videoTrackBytes =
+      f.filesize ?? f.filesize_approx ?? (f.tbr ? estimateSize(f.tbr) : null);
+    const totalEstimatedBytes =
+      videoTrackBytes !== null
+        ? videoTrackBytes + (!hasAudio ? bestAudioBytes : 0)
+        : null;
+
     videoFormats.push({
       id: `mp4-${height}`,
       label: `${height}p ${qualityTag}`,
       resolution: `${height}p`,
       ext: 'mp4',
       mode: 'video',
-      filesizeBytes: f.filesize ?? f.filesize_approx ?? null,
+      filesizeBytes: totalEstimatedBytes,
       fps: f.fps ? Math.round(f.fps) : null,
       vcodec: f.vcodec ?? null,
       acodec: f.acodec ?? null,
@@ -381,14 +415,6 @@ function buildCuratedFormats(
       qualitySelector: hasFfmpeg ? 'bestvideo+bestaudio/best' : 'best[ext=mp4]/best',
     });
   }
-
-  const bestAudioStream = rawFormats
-    .filter((f) => f.acodec && f.acodec !== 'none' && (!f.vcodec || f.vcodec === 'none'))
-    .sort((a, b) => (b.abr ?? 0) - (a.abr ?? 0))[0];
-
-  const duration = info.duration ?? 0;
-  const estimateSize = (kbps: number) =>
-    duration > 0 ? Math.round((kbps * 1000 * duration) / 8) : null;
 
   const audioFormats: VideoFormatOption[] = hasFfmpeg
     ? [
@@ -540,11 +566,30 @@ export function createApiApp(): Express {
         return JSON.parse(stdout) as RawYtDlpInfo;
       };
 
-      const buildAnalyzedPayload = (info: RawYtDlpInfo): AnalyzedVideo => {
+      const buildAnalyzedPayload = async (info: RawYtDlpInfo): Promise<AnalyzedVideo> => {
         const { videoFormats, audioFormats } = buildCuratedFormats(
           info,
           platform,
           Boolean(ffmpegPath)
+        );
+
+        await Promise.all(
+          videoFormats.map(async (fmt) => {
+            if (fmt.filesizeBytes === null && fmt.directUrl) {
+              try {
+                const headRes = await fetch(fmt.directUrl, {
+                  method: 'HEAD',
+                  signal: AbortSignal.timeout(2500),
+                });
+                const len = Number(headRes.headers.get('content-length'));
+                if (Number.isFinite(len) && len > 0) {
+                  fmt.filesizeBytes = len;
+                }
+              } catch {
+                // Keep null fallback if HEAD fails
+              }
+            }
+          })
         );
 
         return {
@@ -565,7 +610,7 @@ export function createApiApp(): Express {
 
       try {
         const info = await runYtDlpInfo();
-        res.json(buildAnalyzedPayload(info));
+        res.json(await buildAnalyzedPayload(info));
         return;
       } catch (execErr: unknown) {
         let errMsg =
@@ -580,7 +625,7 @@ export function createApiApp(): Express {
               '--extractor-args',
               'youtube:player_client=ios,android_vr,mweb',
             ]);
-            res.json(buildAnalyzedPayload(retryInfo));
+            res.json(await buildAnalyzedPayload(retryInfo));
             return;
           } catch (retryErr: unknown) {
             errMsg =
