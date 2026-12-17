@@ -1,4 +1,4 @@
-export type Platform = 'facebook' | 'tiktok' | 'instagram';
+export type Platform = 'youtube' | 'facebook' | 'tiktok' | 'instagram';
 export type PlatformFilter = 'auto' | Platform;
 export type FormatMode = 'video' | 'audio';
 
@@ -32,6 +32,8 @@ export interface AnalyzedVideo {
   webpageUrl: string;
   videoFormats: VideoFormatOption[];
   audioFormats: VideoFormatOption[];
+  streamBlockedByPlatform?: boolean;
+  blockReason?: string;
 }
 
 export interface DownloadHistoryItem {

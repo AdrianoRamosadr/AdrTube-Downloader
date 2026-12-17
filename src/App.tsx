@@ -25,11 +25,13 @@ import type {
 const HISTORY_STORAGE_KEY = 'adrtube_download_history_v2';
 
 const SAMPLE_URLS = {
+  youtube: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
   tiktok: 'https://www.tiktok.com/@tiktok/video/7106594312292453675',
   facebook: 'https://www.facebook.com/facebook/videos/10153231379946729/',
 };
 
 const PLATFORM_LABELS: Record<Platform, string> = {
+  youtube: 'YouTube',
   facebook: 'Facebook',
   tiktok: 'TikTok',
   instagram: 'Instagram',
@@ -64,6 +66,7 @@ export default function App() {
         ? parsed
             .filter(
               (item) =>
+                item.platform === 'youtube' ||
                 item.platform === 'facebook' ||
                 item.platform === 'tiktok' ||
                 item.platform === 'instagram'
@@ -89,7 +92,7 @@ export default function App() {
   async function analyzeUrl(targetUrl: string, filterOverride?: PlatformFilter) {
     const trimmed = targetUrl.trim();
     if (!trimmed) {
-      setErrorMsg('Cole um link público do Facebook, TikTok ou Instagram para iniciar.');
+      setErrorMsg('Cole um link público do YouTube, Facebook, TikTok ou Instagram para iniciar.');
       inputRef.current?.focus();
       return;
     }
@@ -298,10 +301,10 @@ export default function App() {
         >
           <div className="max-w-3xl">
             <h1 className="font-display text-[clamp(1.85rem,4.2vw,3.5rem)] font-bold leading-[1.12] tracking-tight text-white [text-wrap:balance]">
-              Baixe vídeos do Facebook, TikTok e Instagram em segundos.
+              Baixe vídeos do YouTube, Facebook, TikTok e Instagram em segundos.
             </h1>
             <p className="mt-3.5 sm:mt-4 max-w-2xl text-sm sm:text-base leading-relaxed text-[#94A3B8]">
-              Cole o link de qualquer vídeo ou Reel público para baixar em MP4 sem marca d&apos;água no TikTok ou extrair áudio MP3 direto no seu navegador.
+              Cole o link de qualquer vídeo ou Reel público para baixar em MP4, remover marca d&apos;água no TikTok ou extrair áudio MP3 e M4A direto no seu navegador.
             </p>
           </div>
 
@@ -317,6 +320,7 @@ export default function App() {
                   {(
                     [
                       { id: 'auto', label: 'Automático' },
+                      { id: 'youtube', label: 'YouTube' },
                       { id: 'facebook', label: 'Facebook' },
                       { id: 'tiktok', label: 'TikTok' },
                       { id: 'instagram', label: 'Instagram' },
@@ -344,10 +348,18 @@ export default function App() {
                 <span>Testar rápido:</span>
                 <button
                   type="button"
+                  onClick={() => handleSampleClick(SAMPLE_URLS.youtube, 'youtube')}
+                  className="text-white/85 underline decoration-white/25 underline-offset-4 hover:text-white hover:decoration-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  YouTube
+                </button>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
                   onClick={() => handleSampleClick(SAMPLE_URLS.tiktok, 'tiktok')}
                   className="text-white/85 underline decoration-white/25 underline-offset-4 hover:text-white hover:decoration-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  Vídeo do TikTok
+                  TikTok
                 </button>
                 <span aria-hidden="true">·</span>
                 <button
@@ -355,7 +367,7 @@ export default function App() {
                   onClick={() => handleSampleClick(SAMPLE_URLS.facebook, 'facebook')}
                   className="text-white/85 underline decoration-white/25 underline-offset-4 hover:text-white hover:decoration-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  Vídeo do Facebook
+                  Facebook
                 </button>
               </div>
             </div>
@@ -371,8 +383,8 @@ export default function App() {
                   type="url"
                   value={urlInput}
                   onChange={(e) => setUrlInput(e.target.value)}
-                  placeholder="https://www.tiktok.com/... ou https://www.instagram.com/reel/..."
-                  aria-label="Link do vídeo do Facebook, TikTok ou Instagram"
+                  placeholder="https://www.youtube.com/watch?v=... ou https://www.tiktok.com/..."
+                  aria-label="Link do vídeo do YouTube, Facebook, TikTok ou Instagram"
                   className="w-full min-w-0 bg-transparent py-2.5 text-sm text-white placeholder-[#64748B] focus:outline-none"
                 />
                 {urlInput && (
@@ -477,6 +489,9 @@ export default function App() {
               <VideoInspector
                 video={analyzedVideo}
                 onDownloadComplete={handleDownloadComplete}
+                onTrySample={(platform) =>
+                  handleSampleClick(SAMPLE_URLS[platform], platform)
+                }
               />
             </div>
           )}
@@ -585,9 +600,21 @@ export default function App() {
             </div>
 
             <div className="mt-8 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-5 sm:gap-6">
-              <div className="lg:col-span-7 rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-7">
+              <div className="lg:col-span-6 rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-7">
                 <span className="text-xs font-medium text-[#E11D48] font-mono tabular-nums">
-                  01. TikTok Sem Marca d&apos;Água
+                  01. YouTube &amp; Shorts
+                </span>
+                <h3 className="mt-2 font-display text-lg sm:text-xl font-semibold text-white">
+                  Vídeos em MP4, Full HD e Áudio MP3 / M4A
+                </h3>
+                <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
+                  Suporte a links <span className="font-mono text-white/80">youtube.com</span> e <span className="font-mono text-white/80">youtu.be</span> com suporte a cookies autenticados no servidor para baixar vídeos ou extrair apenas o áudio.
+                </p>
+              </div>
+
+              <div className="lg:col-span-6 rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-7">
+                <span className="text-xs font-medium text-[#E11D48] font-mono tabular-nums">
+                  02. TikTok Sem Marca d&apos;Água
                 </span>
                 <h3 className="mt-2 font-display text-lg sm:text-xl font-semibold text-white">
                   Vídeos em HD, Full HD e Áudio Original
@@ -597,9 +624,9 @@ export default function App() {
                 </p>
               </div>
 
-              <div className="lg:col-span-5 rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-7">
+              <div className="lg:col-span-6 rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-7">
                 <span className="text-xs font-medium text-[#E11D48] font-mono tabular-nums">
-                  02. Facebook Watch &amp; Reels
+                  03. Facebook Watch &amp; Reels
                 </span>
                 <h3 className="mt-2 font-display text-lg sm:text-xl font-semibold text-white">
                   Qualidades HD e SD Direto em MP4
@@ -609,20 +636,20 @@ export default function App() {
                 </p>
               </div>
 
-              <div className="md:col-span-2 lg:col-span-12 rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-6">
-                <div className="max-w-2xl">
+              <div className="lg:col-span-6 rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-7 flex flex-col justify-between gap-5">
+                <div>
                   <span className="text-xs font-medium text-[#E11D48] font-mono tabular-nums">
-                    03. Instagram Reels &amp; Publicações
+                    04. Instagram Reels &amp; Publicações
                   </span>
                   <h3 className="mt-2 font-display text-lg sm:text-xl font-semibold text-white">
                     Reels, IGTV e Vídeos Públicos do Feed
                   </h3>
                   <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
-                    Suporte a links <span className="font-mono text-white/80">instagram.com/reel/</span> e <span className="font-mono text-white/80">instagram.com/p/</span> de perfis públicos para salvar vídeos em MP4 diretamente no celular ou computador.
+                    Suporte a links <span className="font-mono text-white/80">instagram.com/reel/</span> e <span className="font-mono text-white/80">instagram.com/p/</span> de perfis públicos para salvar vídeos em MP4 no celular ou computador.
                   </p>
                 </div>
 
-                <div className="grid grid-cols-3 md:flex items-center gap-4 sm:gap-6 border-t md:border-t-0 md:border-l border-white/10 pt-4 md:pt-0 md:pl-8 shrink-0 font-mono text-xs tabular-nums text-[#94A3B8]">
+                <div className="grid grid-cols-3 gap-4 border-t border-white/10 pt-4 font-mono text-xs tabular-nums text-[#94A3B8]">
                   <div>
                     <div className="text-base sm:text-lg font-semibold text-white">MP4</div>
                     <div>Vídeo HD</div>
@@ -659,7 +686,7 @@ export default function App() {
                       01. Copie o link do vídeo
                     </div>
                     <p className="mt-1.5 text-sm leading-relaxed text-[#CBD5E1]">
-                      No Facebook, TikTok ou Instagram, toque em Compartilhar e escolha Copiar link na publicação pública desejada.
+                      No YouTube, Facebook, TikTok ou Instagram, toque em Compartilhar e escolha Copiar link na publicação pública desejada.
                     </p>
                   </div>
 
@@ -733,7 +760,7 @@ export default function App() {
                   Sobre e Contato
                 </h3>
                 <p className="mt-2.5 text-xs leading-relaxed text-[#94A3B8]">
-                  O AdrTube Downloader é uma aplicação web gratuita para análise e transferência de vídeos públicos do Facebook, TikTok e Instagram. Para dúvidas, sugestões ou solicitações de remoção ou conformidade, entre em contato pelo suporte do projeto no repositório oficial.
+                  O AdrTube Downloader é uma aplicação web gratuita para análise e transferência de vídeos públicos do YouTube, Facebook, TikTok e Instagram. Para dúvidas, sugestões ou solicitações de remoção ou conformidade, entre em contato pelo suporte do projeto no repositório oficial.
                 </p>
               </div>
             </div>
@@ -749,7 +776,7 @@ export default function App() {
               AdrTube Downloader
             </span>
             <p className="mt-1">
-              Ferramenta para download pessoal de vídeos e áudios públicos do Facebook, TikTok e Instagram.
+              Ferramenta para download pessoal de vídeos e áudios públicos do YouTube, Facebook, TikTok e Instagram.
             </p>
           </div>
 

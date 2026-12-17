@@ -14,9 +14,11 @@ import type { AnalyzedVideo, FormatMode, Platform, VideoFormatOption } from '../
 interface VideoInspectorProps {
   video: AnalyzedVideo;
   onDownloadComplete: (video: AnalyzedVideo, format: VideoFormatOption) => void;
+  onTrySample?: (platform: 'tiktok' | 'facebook') => void;
 }
 
 const PLATFORM_LABELS: Record<Platform, string> = {
+  youtube: 'YouTube',
   facebook: 'Facebook',
   tiktok: 'TikTok',
   instagram: 'Instagram',
@@ -42,7 +44,11 @@ function formatViews(views: number | null): string | null {
   return `${views} visualizações`;
 }
 
-export function VideoInspector({ video, onDownloadComplete }: VideoInspectorProps) {
+export function VideoInspector({
+  video,
+  onDownloadComplete,
+  onTrySample,
+}: VideoInspectorProps) {
   const [mode, setMode] = useState<FormatMode>('video');
   const [thumbFailed, setThumbFailed] = useState(false);
   const [activeDownloadId, setActiveDownloadId] = useState<string | null>(null);
@@ -264,7 +270,7 @@ export function VideoInspector({ video, onDownloadComplete }: VideoInspectorProp
                 </p>
               </div>
 
-              {hasAudioOptions && (
+              {hasAudioOptions && !video.streamBlockedByPlatform && (
                 <div className="grid grid-cols-2 sm:inline-flex items-center gap-1 rounded-lg bg-[#0B0C10] p-1 border border-white/10 w-full sm:w-auto">
                   <button
                     type="button"
@@ -294,6 +300,46 @@ export function VideoInspector({ video, onDownloadComplete }: VideoInspectorProp
               )}
             </div>
 
+            {video.streamBlockedByPlatform ? (
+              <div className="mt-5 rounded-lg border border-amber-500/30 bg-amber-500/10 p-4 sm:p-5 text-sm text-amber-100">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-2.5 min-w-0">
+                    <p className="font-semibold text-white">
+                      Autenticação do YouTube necessária neste servidor
+                    </p>
+                    <p className="text-xs leading-relaxed text-amber-100/90">
+                      {video.blockReason}
+                    </p>
+                    <p className="text-xs leading-relaxed text-[#CBD5E1]">
+                      Na Vercel, acesse{' '}
+                      <span className="font-mono text-white">Settings → Environment Variables</span>,
+                      crie a variável <span className="font-mono text-white">YT_DLP_COOKIES</span>{' '}
+                      colando o conteúdo do seu arquivo <span className="font-mono text-white">cookies.txt</span>{' '}
+                      e clique em <span className="font-semibold text-white">Redeploy</span>.
+                    </p>
+                    {onTrySample && (
+                      <div className="pt-1 flex flex-wrap items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => onTrySample('tiktok')}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#E11D48] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          Testar com TikTok
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onTrySample('facebook')}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#0B0C10] px-3.5 py-2 text-xs font-medium text-white hover:border-white/30 transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          Testar com Facebook
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
             <div className="mt-3 sm:mt-4 divide-y divide-white/10">
               {formats.map((format) => {
                 const isDownloading = activeDownloadId === format.id;
@@ -375,6 +421,7 @@ export function VideoInspector({ video, onDownloadComplete }: VideoInspectorProp
                 );
               })}
             </div>
+            )}
           </div>
 
           {(downloadError || progressInfo?.phase === 'done') && (

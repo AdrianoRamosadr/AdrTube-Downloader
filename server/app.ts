@@ -20,6 +20,12 @@ function detectFfmpegPath(): string | undefined {
 }
 
 const ALLOWED_VIDEO_HOSTS = new Map<string, Platform>([
+  ['youtube.com', 'youtube'],
+  ['www.youtube.com', 'youtube'],
+  ['m.youtube.com', 'youtube'],
+  ['music.youtube.com', 'youtube'],
+  ['youtu.be', 'youtube'],
+  ['www.youtu.be', 'youtube'],
   ['facebook.com', 'facebook'],
   ['www.facebook.com', 'facebook'],
   ['m.facebook.com', 'facebook'],
@@ -102,7 +108,7 @@ async function ensureYtDlpBinary(): Promise<string> {
 
 function validateAndClassifyUrl(rawUrl: unknown): { url: string; platform: Platform } {
   if (typeof rawUrl !== 'string') {
-    throw new Error('Informe uma URL válida do Facebook, TikTok ou Instagram.');
+    throw new Error('Informe uma URL válida do YouTube, Facebook, TikTok ou Instagram.');
   }
 
   const trimmed = rawUrl.trim();
@@ -129,11 +135,59 @@ function validateAndClassifyUrl(rawUrl: unknown): { url: string; platform: Platf
   const platform = ALLOWED_VIDEO_HOSTS.get(hostname);
   if (!platform) {
     throw new Error(
-      'Domínio não suportado. Utilize links públicos do Facebook (facebook.com, fb.watch), TikTok (tiktok.com) ou Instagram (instagram.com).'
+      'Domínio não suportado. Utilize links públicos do YouTube (youtube.com, youtu.be), Facebook (facebook.com, fb.watch), TikTok (tiktok.com) ou Instagram (instagram.com).'
     );
   }
 
   return { url: parsed.toString(), platform };
+}
+
+function getExtractorEnvArgs(): {
+  args: string[];
+  hasCookies: boolean;
+  cleanup: () => void;
+} {
+  const args: string[] = [];
+  let hasCookies = false;
+  let tmpCookiesPath: string | null = null;
+
+  const cookiesPath = process.env.YT_DLP_COOKIES_PATH?.trim();
+  const rawCookies = process.env.YT_DLP_COOKIES?.trim();
+
+  if (cookiesPath && fs.existsSync(cookiesPath)) {
+    tmpCookiesPath = path.resolve(os.tmpdir(), `adrtube-cookies-${crypto.randomUUID()}.txt`);
+    fs.copyFileSync(cookiesPath, tmpCookiesPath);
+    fs.chmodSync(tmpCookiesPath, 0o600);
+    args.push('--cookies', tmpCookiesPath);
+    hasCookies = true;
+  } else if (rawCookies) {
+    const normalizedCookies = (
+      !rawCookies.includes('\n') && rawCookies.includes('\\n')
+        ? rawCookies.replace(/\\n/g, '\n')
+        : rawCookies
+    ).replace(/\r\n/g, '\n');
+    tmpCookiesPath = path.resolve(os.tmpdir(), `adrtube-cookies-${crypto.randomUUID()}.txt`);
+    fs.writeFileSync(tmpCookiesPath, `${normalizedCookies}\n`, { mode: 0o600 });
+    args.push('--cookies', tmpCookiesPath);
+    hasCookies = true;
+  }
+
+  const proxyUrl = process.env.YT_DLP_PROXY?.trim();
+  if (proxyUrl && /^(https?|socks5h?):\/\//i.test(proxyUrl)) {
+    args.push('--proxy', proxyUrl);
+  }
+
+  const cleanup = () => {
+    if (tmpCookiesPath && fs.existsSync(tmpCookiesPath)) {
+      try {
+        fs.rmSync(tmpCookiesPath, { force: true });
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  };
+
+  return { args, hasCookies, cleanup };
 }
 
 function isAllowedMediaCdnHost(hostname: string): boolean {
@@ -148,6 +202,17 @@ function isAllowedMediaCdnHost(hostname: string): boolean {
     h.endsWith('.tikwm.com') ||
     h.endsWith('.cdninstagram.com') ||
     h === 'scontent.cdninstagram.com'
+  );
+}
+
+function isAllowedThumbnailHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    isAllowedMediaCdnHost(h) ||
+    h === 'i.ytimg.com' ||
+    h === 'i9.ytimg.com' ||
+    h === 'img.youtube.com' ||
+    h.endsWith('.ytimg.com')
   );
 }
 
@@ -770,6 +835,50 @@ async function fetchInstagramEmbedFallback(url: string): Promise<AnalyzedVideo |
   return null;
 }
 
+async function fetchYouTubeOEmbedFallback(
+  url: string,
+  hasCookies: boolean
+): Promise<AnalyzedVideo | null> {
+  try {
+    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
+    const res = await fetch(oembedUrl, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return null;
+
+    const data = (await res.json()) as {
+      title?: string;
+      author_name?: string;
+      author_url?: string;
+      thumbnail_url?: string;
+    };
+
+    const blockReason = hasCookies
+      ? 'O YouTube solicitou uma nova verificação para os cookies atuais em YT_DLP_COOKIES. Exporte um cookies.txt atualizado de uma janela anônima logada no YouTube e atualize a variável YT_DLP_COOKIES nas configurações do servidor.'
+      : 'Este servidor em nuvem ainda não possui cookies autenticados configurados para o YouTube. Cole o conteúdo do seu cookies.txt na variável de ambiente YT_DLP_COOKIES (na Vercel ou .env) para liberar os downloads de vídeo e áudio do YouTube.';
+
+    return {
+      id: crypto.randomUUID(),
+      platform: 'youtube',
+      title: data.title || 'Vídeo do YouTube',
+      uploader: data.author_name || 'YouTube',
+      uploaderUrl: data.author_url || null,
+      durationSeconds: null,
+      durationFormatted: '0:00',
+      viewCount: null,
+      thumbnailUrl: data.thumbnail_url || null,
+      webpageUrl: url,
+      videoFormats: [],
+      audioFormats: [],
+      streamBlockedByPlatform: true,
+      blockReason,
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function enrichDirectFormatSizes(formats: VideoFormatOption[]) {
   await Promise.all(
     formats.map(async (fmt) => {
@@ -801,12 +910,14 @@ export function createApiApp(): Express {
       const { url, platform } = validateAndClassifyUrl(rawUrl);
 
       const platformNames: Record<Platform, string> = {
+        youtube: 'YouTube',
         facebook: 'Facebook',
         tiktok: 'TikTok',
         instagram: 'Instagram',
       };
 
       const filterPlatform: Platform | null =
+        preferredPlatform === 'youtube' ||
         preferredPlatform === 'facebook' ||
         preferredPlatform === 'tiktok' ||
         preferredPlatform === 'instagram'
@@ -822,24 +933,53 @@ export function createApiApp(): Express {
 
       const binary = await ensureYtDlpBinary();
       const ffmpegPath = detectFfmpegPath();
-      const args = [
-        '--dump-json',
-        '--no-playlist',
-        '--no-warnings',
-        '--no-check-certificates',
-        '--js-runtimes',
-        `node:${process.execPath}`,
-        '--',
-        url,
-      ];
 
+      const runAnalyze = async (extraArgs: string[] = []) => {
+        const envCtx = getExtractorEnvArgs();
+        try {
+          const baseArgs = [
+            '--dump-json',
+            '--no-playlist',
+            '--no-warnings',
+            '--no-check-certificates',
+            '--js-runtimes',
+            `node:${process.execPath}`,
+            ...envCtx.args,
+            ...extraArgs,
+            '--',
+            url,
+          ];
+          const { stdout } = await execFileAsync(binary, baseArgs, {
+            timeout: 30000,
+            maxBuffer: 15 * 1024 * 1024,
+          });
+          return { info: JSON.parse(stdout) as RawYtDlpInfo, hasCookies: envCtx.hasCookies };
+        } finally {
+          envCtx.cleanup();
+        }
+      };
+
+      const hasCookies = Boolean(
+        process.env.YT_DLP_COOKIES?.trim() ||
+          (process.env.YT_DLP_COOKIES_PATH?.trim() &&
+            fs.existsSync(process.env.YT_DLP_COOKIES_PATH.trim()))
+      );
       try {
-        const { stdout } = await execFileAsync(binary, args, {
-          timeout: 30000,
-          maxBuffer: 15 * 1024 * 1024,
-        });
+        let analyzed: { info: RawYtDlpInfo; hasCookies: boolean };
+        try {
+          analyzed = await runAnalyze();
+        } catch (firstErr: unknown) {
+          if (platform === 'youtube') {
+            analyzed = await runAnalyze([
+              '--extractor-args',
+              hasCookies ? 'youtube:player_client=web,mweb,tv' : 'youtube:player_client=ios,android_vr,mweb',
+            ]);
+          } else {
+            throw firstErr;
+          }
+        }
+        const info = analyzed.info;
 
-        const info = JSON.parse(stdout) as RawYtDlpInfo;
         const { videoFormats, audioFormats } = buildCuratedFormats(
           info,
           platform,
@@ -870,6 +1010,20 @@ export function createApiApp(): Express {
           execErr instanceof Error
             ? `${execErr.message} ${(execErr as { stderr?: string }).stderr || ''}`
             : String(execErr);
+
+        if (platform === 'youtube') {
+          const ytFallback = await fetchYouTubeOEmbedFallback(url, hasCookies);
+          if (ytFallback) {
+            res.json(ytFallback);
+            return;
+          }
+          res.status(422).json({
+            error: hasCookies
+              ? 'O YouTube solicitou renovação dos cookies em YT_DLP_COOKIES. Atualize os cookies nas variáveis de ambiente e tente novamente.'
+              : 'Configure a variável de ambiente YT_DLP_COOKIES no servidor para baixar vídeos do YouTube.',
+          });
+          return;
+        }
 
         if (platform === 'tiktok') {
           const tikwmFallback = await fetchTikTokViaTikwm(url);
@@ -932,7 +1086,7 @@ export function createApiApp(): Express {
         return;
       }
       const parsed = new URL(rawUrl);
-      if (parsed.protocol !== 'https:' || !isAllowedMediaCdnHost(parsed.hostname)) {
+      if (parsed.protocol !== 'https:' || !isAllowedThumbnailHost(parsed.hostname)) {
         res.status(403).end();
         return;
       }
@@ -966,6 +1120,7 @@ export function createApiApp(): Express {
 
   app.get('/api/download', async (req: Request, res: Response) => {
     let workDir: string | null = null;
+    let cleanupCookies: (() => void) | null = null;
 
     try {
       const { url, platform } = validateAndClassifyUrl(req.query.url);
@@ -1000,12 +1155,16 @@ export function createApiApp(): Express {
       workDir = jobDir;
 
       const outputTemplate = path.join(jobDir, 'media.%(ext)s');
+      const envCtx = getExtractorEnvArgs();
+      cleanupCookies = envCtx.cleanup;
+      const { args: envArgs, hasCookies } = envCtx;
       const args: string[] = [
         '--no-playlist',
         '--no-warnings',
         '--no-check-certificates',
         '--js-runtimes',
         `node:${process.execPath}`,
+        ...envArgs,
       ];
 
       if (ffmpegPath) {
@@ -1053,6 +1212,16 @@ export function createApiApp(): Express {
           });
         });
       } catch (ytDlpErr) {
+        if (platform === 'youtube') {
+          if (/Sign in to confirm|not a bot|LOGIN_REQUIRED|cookies/i.test(stderrLog)) {
+            throw new Error(
+              hasCookies
+                ? 'Os cookies configurados em YT_DLP_COOKIES expiraram ou exigem renovação para baixar do YouTube.'
+                : 'Configure a variável YT_DLP_COOKIES no servidor para autorizar o download no YouTube.'
+            );
+          }
+          throw ytDlpErr;
+        }
         // Fallback stream proxy for TikTok/Instagram when yt-dlp fails
         let fallbackStreamUrl: string | null = null;
         if (platform === 'tiktok') {
@@ -1090,6 +1259,8 @@ export function createApiApp(): Express {
           fs.rmSync(workDir, { recursive: true, force: true });
           workDir = null;
         }
+        cleanupCookies?.();
+        cleanupCookies = null;
 
         const { Readable } = await import('node:stream');
         const nodeStream = Readable.fromWeb(
@@ -1132,6 +1303,8 @@ export function createApiApp(): Express {
           fs.rmSync(workDir, { recursive: true, force: true });
           workDir = null;
         }
+        cleanupCookies?.();
+        cleanupCookies = null;
       };
 
       const stream = fs.createReadStream(targetFile);
@@ -1143,6 +1316,7 @@ export function createApiApp(): Express {
       if (workDir && fs.existsSync(workDir)) {
         fs.rmSync(workDir, { recursive: true, force: true });
       }
+      cleanupCookies?.();
       if (!res.headersSent) {
         const message = err instanceof Error ? err.message : 'Erro ao processar o download.';
         res.status(400).json({ error: message });
