@@ -9,13 +9,18 @@ import {
   Music,
   X,
 } from 'lucide-react';
-import type { AnalyzedVideo, FormatMode, VideoFormatOption } from '../types';
+import type { AnalyzedVideo, FormatMode, Platform, VideoFormatOption } from '../types';
 
 interface VideoInspectorProps {
   video: AnalyzedVideo;
   onDownloadComplete: (video: AnalyzedVideo, format: VideoFormatOption) => void;
-  onTryFacebookSample: () => void;
 }
+
+const PLATFORM_LABELS: Record<Platform, string> = {
+  facebook: 'Facebook',
+  tiktok: 'TikTok',
+  instagram: 'Instagram',
+};
 
 function formatBytes(bytes: number | null): string {
   if (!bytes || bytes <= 0) return 'Automático';
@@ -37,14 +42,9 @@ function formatViews(views: number | null): string | null {
   return `${views} visualizações`;
 }
 
-export function VideoInspector({
-  video,
-  onDownloadComplete,
-  onTryFacebookSample,
-}: VideoInspectorProps) {
+export function VideoInspector({ video, onDownloadComplete }: VideoInspectorProps) {
   const [mode, setMode] = useState<FormatMode>('video');
   const [thumbFailed, setThumbFailed] = useState(false);
-  const [showVercelGuide, setShowVercelGuide] = useState(false);
   const [activeDownloadId, setActiveDownloadId] = useState<string | null>(null);
   const [progressInfo, setProgressInfo] = useState<{
     loadedBytes: number;
@@ -54,7 +54,9 @@ export function VideoInspector({
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [abortController, setAbortController] = useState<AbortController | null>(null);
 
-  const formats = mode === 'video' ? video.videoFormats : video.audioFormats;
+  const hasAudioOptions = video.audioFormats.length > 0;
+  const effectiveMode: FormatMode = mode === 'audio' && hasAudioOptions ? 'audio' : 'video';
+  const formats = effectiveMode === 'video' ? video.videoFormats : video.audioFormats;
   const viewsText = formatViews(video.viewCount);
   const proxiedThumb = video.thumbnailUrl
     ? `/api/thumbnail?url=${encodeURIComponent(video.thumbnailUrl)}`
@@ -84,7 +86,7 @@ export function VideoInspector({
           if (directErr instanceof DOMException && directErr.name === 'AbortError') {
             throw directErr;
           }
-          // Fall back to backend /api/download if direct CDN request is blocked
+          // Fall back to /api/download proxy if direct CDN CORS blocks browser fetch
         }
       }
 
@@ -150,10 +152,11 @@ export function VideoInspector({
       const blob = new Blob(chunks, { type: mimeType });
       const blobUrl = URL.createObjectURL(blob);
 
-      const safeBase = video.title
-        .replace(/[\\/:*?"<>|]/g, '')
-        .trim()
-        .slice(0, 72) || 'AdrTube_Video';
+      const safeBase =
+        video.title
+          .replace(/[\\/:*?"<>|]/g, '')
+          .trim()
+          .slice(0, 72) || 'AdrTube_Video';
       const anchor = document.createElement('a');
       anchor.href = blobUrl;
       anchor.download = `${safeBase}.${format.ext}`;
@@ -188,10 +191,10 @@ export function VideoInspector({
   }
 
   return (
-    <div className="rounded-xl border border-white/10 bg-[#14161D] p-6 md:p-8">
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+    <div className="rounded-xl border border-white/10 bg-[#14161D] p-4 sm:p-6 md:p-8">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
         {/* Left Column: Media Preview & Unboxed Metadata */}
-        <div className="lg:col-span-5 flex flex-col justify-between gap-5">
+        <div className="lg:col-span-5 flex flex-col justify-between gap-4 sm:gap-5">
           <div>
             <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-white/10 bg-[#0B0C10]">
               {proxiedThumb && !thumbFailed ? (
@@ -216,11 +219,9 @@ export function VideoInspector({
             </div>
 
             <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-[#94A3B8]">
-              <span className="font-medium text-white">
-                {video.platform === 'youtube' ? 'YouTube' : 'Facebook'}
-              </span>
+              <span className="font-medium text-white">{PLATFORM_LABELS[video.platform]}</span>
               <span aria-hidden="true">·</span>
-              <span className="truncate max-w-[200px]">{video.uploader}</span>
+              <span className="truncate max-w-[180px] sm:max-w-[220px]">{video.uploader}</span>
               {viewsText && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -229,7 +230,7 @@ export function VideoInspector({
               )}
             </div>
 
-            <h3 className="mt-2 font-display text-lg font-semibold leading-snug text-white [text-wrap:balance]">
+            <h3 className="mt-2 font-display text-base sm:text-lg font-semibold leading-snug text-white [text-wrap:balance] break-words">
               {video.title}
             </h3>
           </div>
@@ -251,23 +252,25 @@ export function VideoInspector({
         {/* Right Column: Formats Matrix */}
         <div className="lg:col-span-7 flex flex-col justify-between">
           <div>
-            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 border-b border-white/10 pb-4">
               <div>
                 <h4 className="font-display text-base font-semibold text-white">
                   Formatos disponíveis
                 </h4>
                 <p className="mt-0.5 text-xs text-[#94A3B8]">
-                  Escolha a resolução em MP4 ou extraia apenas a faixa de áudio.
+                  {hasAudioOptions
+                    ? 'Escolha a resolução em MP4 ou extraia apenas a faixa de áudio.'
+                    : 'Escolha a qualidade em MP4 disponível para download direto.'}
                 </p>
               </div>
 
-              {!video.streamBlockedByPlatform && (
-                <div className="inline-flex items-center gap-1 rounded-lg bg-[#0B0C10] p-1 border border-white/10">
+              {hasAudioOptions && (
+                <div className="grid grid-cols-2 sm:inline-flex items-center gap-1 rounded-lg bg-[#0B0C10] p-1 border border-white/10 w-full sm:w-auto">
                   <button
                     type="button"
                     onClick={() => setMode('video')}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      mode === 'video'
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-2 sm:py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      effectiveMode === 'video'
                         ? 'bg-[#1F2430] text-white'
                         : 'text-[#94A3B8] hover:text-white'
                     }`}
@@ -278,8 +281,8 @@ export function VideoInspector({
                   <button
                     type="button"
                     onClick={() => setMode('audio')}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      mode === 'audio'
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-2 sm:py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      effectiveMode === 'audio'
                         ? 'bg-[#1F2430] text-white'
                         : 'text-[#94A3B8] hover:text-white'
                     }`}
@@ -291,140 +294,87 @@ export function VideoInspector({
               )}
             </div>
 
-            {video.streamBlockedByPlatform ? (
-              <div className="mt-5 rounded-lg border border-amber-500/30 bg-amber-500/10 p-5">
-                <div className="flex items-start gap-3">
-                  <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
-                  <div className="space-y-3 text-sm w-full">
-                    <p className="font-semibold text-amber-200">
-                      Download direto do YouTube bloqueado pelo servidor em nuvem
-                    </p>
-                    <p className="text-amber-100/85 leading-relaxed">
-                      {video.blockReason} Os provedores de nuvem (como a Vercel) usam IPs compartilhados que o YouTube bloqueia automaticamente sem uma sessão ou proxy residencial.
-                    </p>
+            <div className="mt-3 sm:mt-4 divide-y divide-white/10">
+              {formats.map((format) => {
+                const isDownloading = activeDownloadId === format.id;
+                const pct =
+                  isDownloading && progressInfo?.totalBytes
+                    ? Math.min(
+                        99,
+                        Math.round((progressInfo.loadedBytes / progressInfo.totalBytes) * 100)
+                      )
+                    : null;
 
-                    <div className="flex flex-wrap items-center gap-3 pt-1">
-                      <button
-                        type="button"
-                        onClick={onTryFacebookSample}
-                        className="inline-flex items-center gap-2 rounded-lg bg-[#E11D48] px-4 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        <span>Testar com vídeo do Facebook</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setShowVercelGuide((prev) => !prev)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/30 bg-black/20 px-3.5 py-2 text-xs font-medium text-amber-100 hover:bg-black/35 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                      >
-                        <span>
-                          {showVercelGuide
-                            ? 'Ocultar instruções da Vercel'
-                            : 'Como liberar YouTube na Vercel'}
+                return (
+                  <div
+                    key={format.id}
+                    className="flex flex-col xs:flex-row sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 py-3.5 px-2 -mx-2 rounded-lg hover:bg-white/[0.02] transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2.5">
+                        <span className="font-medium text-sm text-white truncate">
+                          {format.label}
                         </span>
-                      </button>
-                    </div>
-
-                    {showVercelGuide && (
-                      <div className="mt-2 rounded-lg border border-white/10 bg-[#0B0C10]/80 p-4 text-xs text-[#CBD5E1] space-y-2 leading-relaxed">
-                        <p className="font-semibold text-white">
-                          Opções para liberar o YouTube na hospedagem Vercel:
-                        </p>
-                        <p>
-                          1. Em <span className="text-white font-medium">Vercel → Settings → Environment Variables</span>, adicione <span className="font-mono text-amber-200">YT_DLP_PROXY</span> (endereço de um proxy HTTP/SOCKS5 residencial) ou <span className="font-mono text-amber-200">COBALT_API_URL</span> (instância Cobalt própria) e faça redeploy.
-                        </p>
-                        <p>
-                          2. Ou baixe o repositório e rode <span className="font-mono text-white">npm install && npm run dev</span> no seu computador — em rede residencial, o YouTube funciona sem configurar variáveis extras.
-                        </p>
+                        <span className="font-mono text-xs text-[#94A3B8] uppercase tabular-nums shrink-0">
+                          {format.ext}
+                        </span>
                       </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="mt-4 divide-y divide-white/10">
-                {formats.map((format) => {
-                  const isDownloading = activeDownloadId === format.id;
-                  const pct =
-                    isDownloading && progressInfo?.totalBytes
-                      ? Math.min(
-                          99,
-                          Math.round((progressInfo.loadedBytes / progressInfo.totalBytes) * 100)
-                        )
-                      : null;
-
-                  return (
-                    <div
-                      key={format.id}
-                      className="flex items-center justify-between gap-4 py-3.5 px-2 -mx-2 rounded-lg hover:bg-white/[0.02] transition-colors"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2.5">
-                          <span className="font-medium text-sm text-white truncate">
-                            {format.label}
-                          </span>
-                          <span className="font-mono text-xs text-[#94A3B8] uppercase tabular-nums">
-                            {format.ext}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-2 text-xs text-[#94A3B8] tabular-nums">
-                          <span>{format.resolution}</span>
-                          {format.fps && format.fps > 30 && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span>{format.fps} fps</span>
-                            </>
-                          )}
-                          <span aria-hidden="true">·</span>
-                          <span>{formatBytes(format.filesizeBytes)}</span>
-                          {format.needsMerge && format.mode === 'video' && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span>Áudio integrado</span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        {isDownloading ? (
-                          <div className="flex items-center gap-2">
-                            <span className="inline-flex items-center gap-2 rounded-lg bg-[#1F2430] px-3.5 py-2 font-mono text-xs text-white tabular-nums whitespace-nowrap">
-                              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E11D48]" />
-                              {progressInfo?.phase === 'preparing'
-                                ? 'Preparando...'
-                                : pct !== null
-                                  ? `${pct}%`
-                                  : formatBytes(progressInfo?.loadedBytes ?? 0)}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={handleCancelDownload}
-                              title="Cancelar download"
-                              aria-label="Cancelar download"
-                              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/10 text-[#94A3B8] hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
-                            >
-                              <X className="h-4 w-4" />
-                            </button>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={Boolean(activeDownloadId)}
-                            onClick={() => handleStartDownload(format)}
-                            className="inline-flex items-center gap-2 rounded-lg bg-[#E11D48] px-4 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                            <span>Baixar</span>
-                          </button>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#94A3B8] tabular-nums">
+                        <span>{format.resolution}</span>
+                        {format.fps && format.fps > 30 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{format.fps} fps</span>
+                          </>
+                        )}
+                        <span aria-hidden="true">·</span>
+                        <span>{formatBytes(format.filesizeBytes)}</span>
+                        {format.needsMerge && format.mode === 'video' && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>Áudio integrado</span>
+                          </>
                         )}
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-            )}
+
+                    <div className="flex items-center justify-end gap-2 shrink-0">
+                      {isDownloading ? (
+                        <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+                          <span className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#1F2430] px-3.5 py-2.5 sm:py-2 font-mono text-xs text-white tabular-nums whitespace-nowrap flex-1 sm:flex-initial">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E11D48]" />
+                            {progressInfo?.phase === 'preparing'
+                              ? 'Preparando...'
+                              : pct !== null
+                                ? `${pct}%`
+                                : formatBytes(progressInfo?.loadedBytes ?? 0)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleCancelDownload}
+                            title="Cancelar download"
+                            aria-label="Cancelar download"
+                            className="inline-flex h-10 w-10 sm:h-9 sm:w-9 items-center justify-center rounded-lg border border-white/10 text-[#94A3B8] hover:text-white hover:bg-white/5 transition-colors cursor-pointer shrink-0"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={Boolean(activeDownloadId)}
+                          onClick={() => handleStartDownload(format)}
+                          className="inline-flex w-full sm:w-auto items-center justify-center gap-2 rounded-lg bg-[#E11D48] px-4 py-2.5 sm:py-2 text-xs font-semibold text-white hover:bg-[#BE123C] disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[42px] sm:min-h-[36px]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>Baixar</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
           {(downloadError || progressInfo?.phase === 'done') && (

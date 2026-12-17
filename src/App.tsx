@@ -7,6 +7,7 @@ import {
   Download,
   Film,
   Loader2,
+  Menu,
   RotateCcw,
   Search,
   Trash2,
@@ -16,15 +17,22 @@ import { VideoInspector } from './components/VideoInspector';
 import type {
   AnalyzedVideo,
   DownloadHistoryItem,
+  Platform,
   PlatformFilter,
   VideoFormatOption,
 } from './types';
 
-const HISTORY_STORAGE_KEY = 'adrtube_download_history_v1';
+const HISTORY_STORAGE_KEY = 'adrtube_download_history_v2';
 
 const SAMPLE_URLS = {
+  tiktok: 'https://www.tiktok.com/@tiktok/video/7106594312292453675',
   facebook: 'https://www.facebook.com/facebook/videos/10153231379946729/',
-  youtube: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
+};
+
+const PLATFORM_LABELS: Record<Platform, string> = {
+  facebook: 'Facebook',
+  tiktok: 'TikTok',
+  instagram: 'Instagram',
 };
 
 function formatHistoryDate(ts: number): string {
@@ -46,12 +54,22 @@ export default function App() {
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [analyzedVideo, setAnalyzedVideo] = useState<AnalyzedVideo | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [history, setHistory] = useState<DownloadHistoryItem[]>(() => {
     try {
       const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
       if (!raw) return [];
       const parsed = JSON.parse(raw) as DownloadHistoryItem[];
-      return Array.isArray(parsed) ? parsed.slice(0, 12) : [];
+      return Array.isArray(parsed)
+        ? parsed
+            .filter(
+              (item) =>
+                item.platform === 'facebook' ||
+                item.platform === 'tiktok' ||
+                item.platform === 'instagram'
+            )
+            .slice(0, 12)
+        : [];
     } catch {
       return [];
     }
@@ -71,7 +89,7 @@ export default function App() {
   async function analyzeUrl(targetUrl: string, filterOverride?: PlatformFilter) {
     const trimmed = targetUrl.trim();
     if (!trimmed) {
-      setErrorMsg('Cole um link público do YouTube ou Facebook para iniciar a análise.');
+      setErrorMsg('Cole um link público do Facebook, TikTok ou Instagram para iniciar.');
       inputRef.current?.focus();
       return;
     }
@@ -146,7 +164,9 @@ export default function App() {
       timestamp: Date.now(),
     };
 
-    setHistory((prev) => [newItem, ...prev.filter((i) => i.webpageUrl !== video.webpageUrl)].slice(0, 12));
+    setHistory((prev) =>
+      [newItem, ...prev.filter((i) => i.webpageUrl !== video.webpageUrl)].slice(0, 12)
+    );
   }
 
   function handleReanalyzeHistory(item: DownloadHistoryItem) {
@@ -160,14 +180,18 @@ export default function App() {
     setHistory([]);
   }
 
+  function handleNavClick() {
+    setMobileMenuOpen(false);
+  }
+
   return (
     <div className="min-h-screen bg-[#0B0C10] text-[#F4F5F7]">
-      {/* Top Bar Contract: Exactly 3 zones separated by gap-8 */}
-      <header className="sticky top-0 z-40 border-b border-white/10 bg-[#0B0C10]/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-[1200px] items-center justify-between gap-8 px-6 py-4">
+      {/* Top Bar Contract: 3 zones on desktop, compact responsive drawer on mobile */}
+      <header className="sticky top-0 z-40 border-b border-white/10 bg-[#0B0C10]/95 backdrop-blur-md">
+        <div className="mx-auto flex max-w-[1200px] items-center justify-between gap-4 sm:gap-8 px-4 sm:px-6 py-3.5 sm:py-4">
           <a
             href="#baixar"
-            className="font-display text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+            className="font-display text-base sm:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
           >
             AdrTube Downloader
           </a>
@@ -202,100 +226,154 @@ export default function App() {
             </a>
           </nav>
 
-          <div className="flex items-center shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => {
+                setMobileMenuOpen(false);
                 document.getElementById('baixar')?.scrollIntoView({ behavior: 'smooth' });
                 void handlePasteFromClipboard();
               }}
-              className="inline-flex items-center gap-2 rounded-lg bg-[#E11D48] px-4 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-2 rounded-lg bg-[#E11D48] px-3.5 sm:px-4 py-2 text-xs font-semibold text-white hover:bg-[#BE123C] transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[38px]"
             >
               <ClipboardPaste className="h-3.5 w-3.5" />
               <span>Colar Link</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              aria-label={mobileMenuOpen ? 'Fechar menu' : 'Abrir menu'}
+              aria-expanded={mobileMenuOpen}
+              className="inline-flex md:hidden h-10 w-10 items-center justify-center rounded-lg border border-white/10 text-[#CBD5E1] hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
+            >
+              {mobileMenuOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+            </button>
           </div>
         </div>
+
+        {/* Mobile Drawer Navigation */}
+        {mobileMenuOpen && (
+          <nav
+            aria-label="Menu mobile"
+            className="md:hidden border-t border-white/10 bg-[#0B0C10] px-4 py-3 flex flex-col gap-1"
+          >
+            <a
+              href="#baixar"
+              onClick={handleNavClick}
+              className="rounded-lg px-3 py-2.5 text-sm font-medium text-[#CBD5E1] hover:bg-white/5 hover:text-white"
+            >
+              Baixar Vídeo
+            </a>
+            <a
+              href="#historico"
+              onClick={handleNavClick}
+              className="rounded-lg px-3 py-2.5 text-sm font-medium text-[#CBD5E1] hover:bg-white/5 hover:text-white"
+            >
+              Histórico
+            </a>
+            <a
+              href="#formatos"
+              onClick={handleNavClick}
+              className="rounded-lg px-3 py-2.5 text-sm font-medium text-[#CBD5E1] hover:bg-white/5 hover:text-white"
+            >
+              Formatos
+            </a>
+            <a
+              href="#como-usar"
+              onClick={handleNavClick}
+              className="rounded-lg px-3 py-2.5 text-sm font-medium text-[#CBD5E1] hover:bg-white/5 hover:text-white"
+            >
+              Como Usar
+            </a>
+          </nav>
+        )}
       </header>
 
       <main>
         {/* Hero & Active Downloader Workspace */}
-        <section id="baixar" className="mx-auto max-w-[1200px] px-6 pt-14 pb-16 md:pt-20 md:pb-24">
+        <section
+          id="baixar"
+          className="mx-auto max-w-[1200px] px-4 sm:px-6 pt-10 pb-14 sm:pt-14 sm:pb-16 md:pt-20 md:pb-24"
+        >
           <div className="max-w-3xl">
-            <h1 className="font-display text-[clamp(2.25rem,4vw,3.5rem)] font-bold leading-[1.1] tracking-tight text-white [text-wrap:balance]">
-              Baixe vídeos do YouTube e Facebook em segundos.
+            <h1 className="font-display text-[clamp(1.85rem,4.2vw,3.5rem)] font-bold leading-[1.12] tracking-tight text-white [text-wrap:balance]">
+              Baixe vídeos do Facebook, TikTok e Instagram em segundos.
             </h1>
-            <p className="mt-4 max-w-2xl text-base leading-relaxed text-[#94A3B8]">
-              Cole o link de qualquer vídeo público para extrair arquivos MP4 em alta definição ou faixas de áudio MP3 diretamente no seu dispositivo.
+            <p className="mt-3.5 sm:mt-4 max-w-2xl text-sm sm:text-base leading-relaxed text-[#94A3B8]">
+              Cole o link de qualquer vídeo ou Reel público para baixar em MP4 sem marca d&apos;água no TikTok ou extrair áudio MP3 direto no seu navegador.
             </p>
           </div>
 
-          {/* Interactive Platform Filter + URL Input */}
-          <div className="mt-10">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-4">
-              <div
-                role="tablist"
-                aria-label="Filtrar plataforma"
-                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#14161D] p-1"
-              >
-                {(
-                  [
-                    { id: 'auto', label: 'Automático' },
-                    { id: 'youtube', label: 'YouTube' },
-                    { id: 'facebook', label: 'Facebook' },
-                  ] as const
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    role="tab"
-                    aria-selected={platformFilter === tab.id}
-                    type="button"
-                    onClick={() => setPlatformFilter(tab.id)}
-                    className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      platformFilter === tab.id
-                        ? 'bg-[#1F2430] text-white'
-                        : 'text-[#94A3B8] hover:text-white'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
+          {/* Interactive Platform Filter + Responsive URL Input */}
+          <div className="mt-8 sm:mt-10">
+            <div className="mb-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="overflow-x-auto pb-1 sm:pb-0">
+                <div
+                  role="tablist"
+                  aria-label="Filtrar plataforma"
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#14161D] p-1"
+                >
+                  {(
+                    [
+                      { id: 'auto', label: 'Automático' },
+                      { id: 'facebook', label: 'Facebook' },
+                      { id: 'tiktok', label: 'TikTok' },
+                      { id: 'instagram', label: 'Instagram' },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      role="tab"
+                      aria-selected={platformFilter === tab.id}
+                      type="button"
+                      onClick={() => setPlatformFilter(tab.id)}
+                      className={`rounded-md px-3 sm:px-3.5 py-2 sm:py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        platformFilter === tab.id
+                          ? 'bg-[#1F2430] text-white'
+                          : 'text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-3 text-xs text-[#94A3B8]">
+              <div className="flex flex-wrap items-center gap-2.5 text-xs text-[#94A3B8]">
                 <span>Testar rápido:</span>
                 <button
                   type="button"
-                  onClick={() => handleSampleClick(SAMPLE_URLS.facebook, 'facebook')}
-                  className="text-white/80 underline decoration-white/25 underline-offset-4 hover:text-white hover:decoration-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={() => handleSampleClick(SAMPLE_URLS.tiktok, 'tiktok')}
+                  className="text-white/85 underline decoration-white/25 underline-offset-4 hover:text-white hover:decoration-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  Vídeo do Facebook
+                  Vídeo do TikTok
                 </button>
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
-                  onClick={() => handleSampleClick(SAMPLE_URLS.youtube, 'youtube')}
-                  className="text-white/80 underline decoration-white/25 underline-offset-4 hover:text-white hover:decoration-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  onClick={() => handleSampleClick(SAMPLE_URLS.facebook, 'facebook')}
+                  className="text-white/85 underline decoration-white/25 underline-offset-4 hover:text-white hover:decoration-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  Vídeo do YouTube
+                  Vídeo do Facebook
                 </button>
               </div>
             </div>
 
             <form
               onSubmit={handleSubmit}
-              className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 rounded-xl border border-white/10 bg-[#14161D] p-2.5 focus-within:border-[#E11D48] transition-colors"
+              className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3 rounded-xl border border-white/10 bg-[#14161D] p-2.5 focus-within:border-[#E11D48] transition-colors"
             >
-              <div className="flex flex-1 items-center gap-3 px-2">
+              <div className="flex flex-1 items-center gap-2.5 sm:gap-3 px-2 min-w-0">
                 <Search className="h-4 w-4 text-[#94A3B8] shrink-0" />
                 <input
                   ref={inputRef}
                   type="url"
                   value={urlInput}
                   onChange={(e) => setUrlInput(e.target.value)}
-                  placeholder="https://www.youtube.com/watch?v=... ou https://www.facebook.com/watch/?v=..."
-                  aria-label="Link do vídeo do YouTube ou Facebook"
-                  className="w-full bg-transparent py-2.5 text-sm text-white placeholder-[#64748B] focus:outline-none"
+                  placeholder="https://www.tiktok.com/... ou https://www.instagram.com/reel/..."
+                  aria-label="Link do vídeo do Facebook, TikTok ou Instagram"
+                  className="w-full min-w-0 bg-transparent py-2.5 text-sm text-white placeholder-[#64748B] focus:outline-none"
                 />
                 {urlInput && (
                   <button
@@ -306,18 +384,18 @@ export default function App() {
                       inputRef.current?.focus();
                     }}
                     aria-label="Limpar campo"
-                    className="rounded-md p-1.5 text-[#94A3B8] hover:text-white hover:bg-white/5 transition-colors cursor-pointer"
+                    className="rounded-md p-2 text-[#94A3B8] hover:text-white hover:bg-white/5 transition-colors cursor-pointer shrink-0"
                   >
                     <X className="h-4 w-4" />
                   </button>
                 )}
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="grid grid-cols-2 sm:flex items-center gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={handlePasteFromClipboard}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-[#0B0C10] px-4 py-2.5 text-xs font-medium text-[#CBD5E1] hover:text-white hover:border-white/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-[#0B0C10] px-4 py-3 sm:py-2.5 text-xs font-medium text-[#CBD5E1] hover:text-white hover:border-white/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[44px]"
                 >
                   <ClipboardPaste className="h-3.5 w-3.5" />
                   <span>Colar</span>
@@ -326,7 +404,7 @@ export default function App() {
                 <button
                   type="submit"
                   disabled={isAnalyzing}
-                  className="inline-flex flex-1 sm:flex-initial items-center justify-center gap-2 rounded-lg bg-[#E11D48] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#BE123C] disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#E11D48] px-5 sm:px-6 py-3 sm:py-2.5 text-sm font-semibold text-white hover:bg-[#BE123C] disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[44px]"
                 >
                   {isAnalyzing ? (
                     <>
@@ -358,7 +436,7 @@ export default function App() {
                 type="button"
                 onClick={() => setErrorMsg(null)}
                 aria-label="Fechar aviso"
-                className="text-rose-300 hover:text-white cursor-pointer"
+                className="text-rose-300 hover:text-white cursor-pointer p-1"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -367,17 +445,17 @@ export default function App() {
 
           {/* Loading Skeleton matching VideoInspector geometry */}
           {isAnalyzing && (
-            <div className="mt-8 rounded-xl border border-white/10 bg-[#14161D] p-6 md:p-8 animate-pulse">
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+            <div className="mt-8 rounded-xl border border-white/10 bg-[#14161D] p-4 sm:p-6 md:p-8 animate-pulse">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8">
                 <div className="lg:col-span-5 space-y-4">
                   <div className="aspect-video w-full rounded-lg bg-white/5" />
                   <div className="h-3 w-40 rounded bg-white/5" />
                   <div className="h-5 w-4/5 rounded bg-white/5" />
                 </div>
                 <div className="lg:col-span-7 space-y-4">
-                  <div className="flex items-center justify-between border-b border-white/10 pb-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/10 pb-4">
                     <div className="h-5 w-40 rounded bg-white/5" />
-                    <div className="h-8 w-44 rounded-lg bg-white/5" />
+                    <div className="h-8 w-full sm:w-44 rounded-lg bg-white/5" />
                   </div>
                   {[1, 2, 3, 4].map((row) => (
                     <div key={row} className="flex items-center justify-between py-3">
@@ -399,18 +477,17 @@ export default function App() {
               <VideoInspector
                 video={analyzedVideo}
                 onDownloadComplete={handleDownloadComplete}
-                onTryFacebookSample={() => handleSampleClick(SAMPLE_URLS.facebook, 'facebook')}
               />
             </div>
           )}
         </section>
 
         {/* Download History Section */}
-        <section id="historico" className="border-t border-white/10 py-16">
-          <div className="mx-auto max-w-[1200px] px-6">
+        <section id="historico" className="border-t border-white/10 py-12 sm:py-16">
+          <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
-                <h2 className="font-display text-2xl font-bold tracking-tight text-white">
+                <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
                   Histórico recente
                 </h2>
                 <p className="mt-1 text-sm text-[#94A3B8]">
@@ -422,7 +499,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleClearHistory}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 px-3.5 py-2 text-xs font-medium text-[#94A3B8] hover:text-white hover:border-white/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 px-3.5 py-2 text-xs font-medium text-[#94A3B8] hover:text-white hover:border-white/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   <span>Limpar histórico</span>
@@ -431,7 +508,7 @@ export default function App() {
             </div>
 
             {history.length === 0 ? (
-              <div className="mt-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 rounded-xl border border-white/10 bg-[#14161D] p-6">
+              <div className="mt-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-6">
                 <div className="flex items-center gap-3.5">
                   <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#0B0C10] border border-white/10 text-[#94A3B8] shrink-0">
                     <Clock className="h-4 w-4" />
@@ -448,7 +525,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => inputRef.current?.focus()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0B0C10] px-4 py-2 text-xs font-medium text-white hover:border-white/25 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-[#0B0C10] px-4 py-2.5 sm:py-2 text-xs font-medium text-white hover:border-white/25 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
                 >
                   <span>Analisar primeiro link</span>
                 </button>
@@ -458,10 +535,10 @@ export default function App() {
                 {history.map((item) => (
                   <div
                     key={item.id}
-                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-5 py-4 hover:bg-white/[0.02] transition-colors"
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 px-4 sm:px-5 py-4 hover:bg-white/[0.02] transition-colors"
                   >
-                    <div className="min-w-0 flex items-center gap-4">
-                      <div className="flex h-10 w-14 items-center justify-center overflow-hidden rounded bg-[#0B0C10] border border-white/10 shrink-0">
+                    <div className="min-w-0 flex items-center gap-3.5 sm:gap-4">
+                      <div className="flex h-10 w-12 sm:w-14 items-center justify-center overflow-hidden rounded bg-[#0B0C10] border border-white/10 shrink-0">
                         <Film className="h-4 w-4 text-[#94A3B8]" />
                       </div>
                       <div className="min-w-0">
@@ -470,7 +547,7 @@ export default function App() {
                         </p>
                         <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-[#94A3B8] tabular-nums">
                           <span className="text-white/80">
-                            {item.platform === 'youtube' ? 'YouTube' : 'Facebook'}
+                            {PLATFORM_LABELS[item.platform]}
                           </span>
                           <span aria-hidden="true">·</span>
                           <span>{item.formatLabel}</span>
@@ -483,7 +560,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => handleReanalyzeHistory(item)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#0B0C10] px-3.5 py-2 text-xs font-medium text-white hover:border-white/25 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      className="inline-flex w-full sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-white/10 bg-[#0B0C10] px-3.5 py-2.5 sm:py-2 text-xs font-medium text-white hover:border-white/25 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
                       <span>Reanalisar</span>
@@ -496,67 +573,67 @@ export default function App() {
         </section>
 
         {/* Capabilities Bento Grid */}
-        <section id="formatos" className="border-t border-white/10 py-16">
-          <div className="mx-auto max-w-[1200px] px-6">
+        <section id="formatos" className="border-t border-white/10 py-12 sm:py-16">
+          <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
             <div className="max-w-2xl">
-              <h2 className="font-display text-2xl font-bold tracking-tight text-white">
-                Recursos e formatos suportados
+              <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
+                Plataformas e formatos suportados
               </h2>
               <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
-                Extração direta com processamento de áudio e vídeo integrado no servidor para gerar arquivos compatíveis com qualquer reprodutor.
+                Extração direta em nuvem ou local com seleção de qualidade e transferência otimizada para celular e computador.
               </p>
             </div>
 
-            <div className="mt-8 grid grid-cols-1 lg:grid-cols-12 gap-6">
-              <div className="lg:col-span-7 rounded-xl border border-white/10 bg-[#14161D] p-7">
+            <div className="mt-8 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-5 sm:gap-6">
+              <div className="lg:col-span-7 rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-7">
                 <span className="text-xs font-medium text-[#E11D48] font-mono tabular-nums">
-                  01. Vídeo em Alta Definição
+                  01. TikTok Sem Marca d&apos;Água
                 </span>
-                <h3 className="mt-2 font-display text-xl font-semibold text-white">
-                  YouTube Watch, Shorts e Streams MP4
+                <h3 className="mt-2 font-display text-lg sm:text-xl font-semibold text-white">
+                  Vídeos em HD, Full HD e Áudio Original
                 </h3>
                 <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
-                  Suporte a links <span className="font-mono text-white/80">youtube.com</span>, <span className="font-mono text-white/80">youtu.be</span> e Shorts com seleção por resolução (360p, 480p, 720p HD, 1080p Full HD até 4K) e união automática das faixas de vídeo e áudio em MP4.
+                  Cole links <span className="font-mono text-white/80">tiktok.com</span> ou <span className="font-mono text-white/80">vm.tiktok.com</span> para baixar arquivos MP4 limpos sem marca d&apos;água em H.264/HEVC ou extrair apenas a música em MP3.
                 </p>
               </div>
 
-              <div className="lg:col-span-5 rounded-xl border border-white/10 bg-[#14161D] p-7">
+              <div className="lg:col-span-5 rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-7">
                 <span className="text-xs font-medium text-[#E11D48] font-mono tabular-nums">
-                  02. Redes Sociais
+                  02. Facebook Watch &amp; Reels
                 </span>
-                <h3 className="mt-2 font-display text-xl font-semibold text-white">
-                  Facebook Watch, Reels e Links Curtos
+                <h3 className="mt-2 font-display text-lg sm:text-xl font-semibold text-white">
+                  Qualidades HD e SD Direto em MP4
                 </h3>
                 <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
-                  Compatível com vídeos públicos de páginas, Reels e links <span className="font-mono text-white/80">fb.watch</span>, oferecendo download direto nas qualidades HD e SD originais.
+                  Compatível com vídeos públicos de páginas, Reels e links curtos <span className="font-mono text-white/80">fb.watch</span>, exibindo o tamanho real em MB antes de baixar.
                 </p>
               </div>
 
-              <div className="lg:col-span-12 rounded-xl border border-white/10 bg-[#14161D] p-7 flex flex-col md:flex-row md:items-center justify-between gap-6">
+              <div className="md:col-span-2 lg:col-span-12 rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-6">
                 <div className="max-w-2xl">
                   <span className="text-xs font-medium text-[#E11D48] font-mono tabular-nums">
-                    03. Conversão de Áudio
+                    03. Instagram Reels &amp; Publicações
                   </span>
-                  <h3 className="mt-2 font-display text-xl font-semibold text-white">
-                    Extração limpa em MP3 (320 kbps / 192 kbps) e M4A
+                  <h3 className="mt-2 font-display text-lg sm:text-xl font-semibold text-white">
+                    Reels, IGTV e Vídeos Públicos do Feed
                   </h3>
                   <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
-                    Converta palestras, podcasts ou trilhas sonoras de vídeos públicos diretamente para MP3 em alta taxa de bits ou baixe o fluxo original AAC/M4A sem perdas adicionais.
+                    Suporte a links <span className="font-mono text-white/80">instagram.com/reel/</span> e <span className="font-mono text-white/80">instagram.com/p/</span> de perfis públicos para salvar vídeos em MP4 diretamente no celular ou computador.
                   </p>
                 </div>
 
-                <div className="flex items-center gap-6 border-t md:border-t-0 md:border-l border-white/10 pt-4 md:pt-0 md:pl-8 shrink-0 font-mono text-xs tabular-nums text-[#94A3B8]">
+                <div className="grid grid-cols-3 md:flex items-center gap-4 sm:gap-6 border-t md:border-t-0 md:border-l border-white/10 pt-4 md:pt-0 md:pl-8 shrink-0 font-mono text-xs tabular-nums text-[#94A3B8]">
                   <div>
-                    <div className="text-lg font-semibold text-white">MP4</div>
-                    <div>Vídeo + Áudio</div>
+                    <div className="text-base sm:text-lg font-semibold text-white">MP4</div>
+                    <div>Vídeo HD</div>
                   </div>
                   <div>
-                    <div className="text-lg font-semibold text-white">320k</div>
-                    <div>MP3 Estéreo</div>
+                    <div className="text-base sm:text-lg font-semibold text-white">320k</div>
+                    <div>MP3 Áudio</div>
                   </div>
                   <div>
-                    <div className="text-lg font-semibold text-white">M4A</div>
-                    <div>AAC Original</div>
+                    <div className="text-base sm:text-lg font-semibold text-white">Limpo</div>
+                    <div>Sem logo</div>
                   </div>
                 </div>
               </div>
@@ -564,25 +641,25 @@ export default function App() {
           </div>
         </section>
 
-        {/* How To Use Split Section with Generated Studio Image */}
-        <section id="como-usar" className="border-t border-white/10 py-16">
-          <div className="mx-auto max-w-[1200px] px-6">
+        {/* How To Use Split Section */}
+        <section id="como-usar" className="border-t border-white/10 py-12 sm:py-16">
+          <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
               <div className="lg:col-span-6 flex flex-col justify-center">
-                <h2 className="font-display text-2xl font-bold tracking-tight text-white">
+                <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
                   Como baixar em três passos
                 </h2>
                 <p className="mt-2 text-sm text-[#94A3B8]">
-                  Sem cadastros, sem extensões externas e sem etapas desnecessárias.
+                  Sem cadastros, sem aplicativos adicionais e compatível com celular ou desktop.
                 </p>
 
-                <div className="mt-8 space-y-6">
+                <div className="mt-6 sm:mt-8 space-y-5 sm:space-y-6">
                   <div className="border-b border-white/10 pb-5">
                     <div className="font-mono text-xs text-[#E11D48] tabular-nums">
                       01. Copie o link do vídeo
                     </div>
                     <p className="mt-1.5 text-sm leading-relaxed text-[#CBD5E1]">
-                      Acesse o vídeo público no YouTube ou Facebook, copie o endereço da barra do navegador ou use o botão Compartilhar.
+                      No Facebook, TikTok ou Instagram, toque em Compartilhar e escolha Copiar link na publicação pública desejada.
                     </p>
                   </div>
 
@@ -591,23 +668,23 @@ export default function App() {
                       02. Analise os formatos disponíveis
                     </div>
                     <p className="mt-1.5 text-sm leading-relaxed text-[#CBD5E1]">
-                      Cole o endereço no AdrTube Downloader e clique em Analisar Vídeo para visualizar a miniatura, duração e qualidades reais.
+                      Cole o endereço no AdrTube Downloader e toque em Analisar Vídeo para ver miniatura, duração e tamanho em MB.
                     </p>
                   </div>
 
                   <div>
                     <div className="font-mono text-xs text-[#E11D48] tabular-nums">
-                      03. Salve o arquivo no seu dispositivo
+                      03. Salve no seu dispositivo
                     </div>
                     <p className="mt-1.5 text-sm leading-relaxed text-[#CBD5E1]">
-                      Clique em Baixar na resolução MP4 desejada ou na aba de áudio MP3 e acompanhe a transferência em tempo real.
+                      Toque em Baixar na qualidade MP4 escolhida ou na aba de áudio e acompanhe o progresso em tempo real.
                     </p>
                   </div>
                 </div>
               </div>
 
               <div className="lg:col-span-6">
-                <div className="relative h-full min-h-[280px] overflow-hidden rounded-xl border border-white/10 bg-[#14161D]">
+                <div className="relative h-full min-h-[220px] sm:min-h-[280px] overflow-hidden rounded-xl border border-white/10 bg-[#14161D]">
                   {!studioImgError ? (
                     <img
                       src="/src/assets/images/studio_media_desk_1797514281874.jpg"
@@ -617,7 +694,7 @@ export default function App() {
                       className="h-full w-full object-cover"
                     />
                   ) : (
-                    <div className="flex h-full min-h-[280px] w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#1A1D26] to-[#0B0C10] p-8 text-center">
+                    <div className="flex h-full min-h-[240px] w-full flex-col items-center justify-center gap-2 bg-gradient-to-br from-[#1A1D26] to-[#0B0C10] p-8 text-center">
                       <Film className="h-10 w-10 text-[#E11D48]" />
                       <span className="font-display text-base font-semibold text-white">
                         AdrTube Downloader Studio
@@ -633,17 +710,17 @@ export default function App() {
 
       {/* Quiet Footer */}
       <footer className="border-t border-white/10 py-10">
-        <div className="mx-auto flex max-w-[1200px] flex-col sm:flex-row items-start sm:items-center justify-between gap-6 px-6 text-xs text-[#94A3B8]">
+        <div className="mx-auto flex max-w-[1200px] flex-col sm:flex-row items-start sm:items-center justify-between gap-6 px-4 sm:px-6 text-xs text-[#94A3B8]">
           <div>
             <span className="font-display text-sm font-semibold text-white">
               AdrTube Downloader
             </span>
             <p className="mt-1">
-              Ferramenta para download pessoal de vídeos e áudios públicos do YouTube e Facebook.
+              Ferramenta para download pessoal de vídeos e áudios públicos do Facebook, TikTok e Instagram.
             </p>
           </div>
 
-          <div className="flex items-center gap-6">
+          <div className="flex flex-wrap items-center gap-5 sm:gap-6">
             <a href="#baixar" className="hover:text-white transition-colors whitespace-nowrap">
               Baixar Vídeo
             </a>
