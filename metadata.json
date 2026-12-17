@@ -1,0 +1,6 @@
+{
+  "name": "AdrTube Downloader",
+  "description": "Baixe vídeos e áudios públicos do YouTube e Facebook em MP4 HD ou MP3 diretamente pelo navegador.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
