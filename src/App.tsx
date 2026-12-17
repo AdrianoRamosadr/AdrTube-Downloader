@@ -706,6 +706,39 @@ export default function App() {
             </div>
           </div>
         </section>
+        {/* Privacy, Terms & Transparency Section for AdSense Review */}
+        <section id="privacidade" className="border-t border-white/10 py-12 sm:py-16">
+          <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              <div className="rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-6">
+                <h3 className="font-display text-base font-semibold text-white">
+                  Política de Privacidade
+                </h3>
+                <p className="mt-2.5 text-xs leading-relaxed text-[#94A3B8]">
+                  O AdrTube Downloader não armazena os vídeos analisados nem exige cadastro. O histórico recente fica salvo apenas no armazenamento local do seu navegador. Utilizamos serviços de publicidade do Google AdSense, que podem empregar cookies para exibir anúncios relevantes; você pode gerenciar suas preferências nas Configurações de Anúncios do Google.
+                </p>
+              </div>
+
+              <div id="termos" className="rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-6">
+                <h3 className="font-display text-base font-semibold text-white">
+                  Termos de Uso e Direitos Autorais
+                </h3>
+                <p className="mt-2.5 text-xs leading-relaxed text-[#94A3B8]">
+                  Esta ferramenta destina-se exclusivamente ao download de conteúdos públicos para uso pessoal, educativo ou arquivo próprio. O usuário é integralmente responsável por respeitar os direitos autorais e os termos das plataformas de origem. Não hospedamos arquivos de mídia em nossos servidores.
+                </p>
+              </div>
+
+              <div id="contato" className="rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-6">
+                <h3 className="font-display text-base font-semibold text-white">
+                  Sobre e Contato
+                </h3>
+                <p className="mt-2.5 text-xs leading-relaxed text-[#94A3B8]">
+                  O AdrTube Downloader é uma aplicação web gratuita para análise e transferência de vídeos públicos do Facebook, TikTok e Instagram. Para dúvidas, sugestões ou solicitações de remoção ou conformidade, entre em contato pelo suporte do projeto no repositório oficial.
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
       </main>
 
       {/* Quiet Footer */}
@@ -724,14 +757,17 @@ export default function App() {
             <a href="#baixar" className="hover:text-white transition-colors whitespace-nowrap">
               Baixar Vídeo
             </a>
-            <a href="#historico" className="hover:text-white transition-colors whitespace-nowrap">
-              Histórico
-            </a>
             <a href="#formatos" className="hover:text-white transition-colors whitespace-nowrap">
               Formatos
             </a>
             <a href="#como-usar" className="hover:text-white transition-colors whitespace-nowrap">
               Como Usar
+            </a>
+            <a href="#privacidade" className="hover:text-white transition-colors whitespace-nowrap">
+              Privacidade
+            </a>
+            <a href="#termos" className="hover:text-white transition-colors whitespace-nowrap">
+              Termos
             </a>
           </div>
         </div>

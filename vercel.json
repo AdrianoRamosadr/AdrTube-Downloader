@@ -13,7 +13,7 @@
       "destination": "/api/index.ts"
     },
     {
-      "source": "/((?!api/|assets/|src/).*)",
+      "source": "/((?!api/|assets/|src/|favicon\\.svg|ads\\.txt|robots\\.txt).*)",
       "destination": "/index.html"
     }
   ]
