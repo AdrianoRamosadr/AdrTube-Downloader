@@ -3,7 +3,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
+import { createGunzip } from 'node:zlib';
 import express from 'express';
 import type { Express, Request, Response } from 'express';
 import type { AnalyzedVideo, Platform, VideoFormatOption } from '../src/types.ts';
@@ -12,11 +15,71 @@ const execFileAsync = promisify(execFile);
 
 const YTDLP_FILENAME = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
 const YTDLP_TMP_PATH = path.resolve(os.tmpdir(), YTDLP_FILENAME);
+const FFMPEG_TMP_PATH = path.resolve(
+  os.tmpdir(),
+  process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
+);
+
+let ffmpegInstallPromise: Promise<string | undefined> | null = null;
 
 function detectFfmpegPath(): string | undefined {
   if (fs.existsSync('/usr/bin/ffmpeg')) return '/usr/bin/ffmpeg';
   if (fs.existsSync('/usr/local/bin/ffmpeg')) return '/usr/local/bin/ffmpeg';
+  if (fs.existsSync(FFMPEG_TMP_PATH)) return FFMPEG_TMP_PATH;
   return undefined;
+}
+
+function canProvideFfmpeg(): boolean {
+  return Boolean(detectFfmpegPath()) || (process.platform === 'linux' && process.arch === 'x64');
+}
+
+async function ensureFfmpegBinary(): Promise<string | undefined> {
+  const existing = detectFfmpegPath();
+  if (existing) {
+    if (existing === FFMPEG_TMP_PATH && process.platform !== 'win32') {
+      try {
+        fs.accessSync(FFMPEG_TMP_PATH, fs.constants.X_OK);
+      } catch {
+        fs.chmodSync(FFMPEG_TMP_PATH, 0o755);
+      }
+    }
+    return existing;
+  }
+
+  if (process.platform !== 'linux' || process.arch !== 'x64') {
+    return undefined;
+  }
+
+  if (!ffmpegInstallPromise) {
+    ffmpegInstallPromise = (async () => {
+      const url =
+        'https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-x64.gz';
+      const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(25000) });
+      if (!response.ok || !response.body) {
+        return undefined;
+      }
+
+      const tmpDownload = `${FFMPEG_TMP_PATH}.${crypto.randomUUID()}`;
+      try {
+        const bodyStream = Readable.fromWeb(
+          response.body as unknown as import('node:stream/web').ReadableStream
+        );
+        await pipeline(bodyStream, createGunzip(), fs.createWriteStream(tmpDownload, { mode: 0o755 }));
+        fs.chmodSync(tmpDownload, 0o755);
+        fs.renameSync(tmpDownload, FFMPEG_TMP_PATH);
+        return FFMPEG_TMP_PATH;
+      } catch {
+        if (fs.existsSync(tmpDownload)) {
+          fs.rmSync(tmpDownload, { force: true });
+        }
+        return undefined;
+      }
+    })().finally(() => {
+      ffmpegInstallPromise = null;
+    });
+  }
+
+  return ffmpegInstallPromise;
 }
 
 const ALLOWED_VIDEO_HOSTS = new Map<string, Platform>([
@@ -256,6 +319,7 @@ function sanitizeFilename(name: string, ext: string): string {
 interface RawYtDlpFormat {
   format_id?: string;
   ext?: string;
+  protocol?: string;
   url?: string;
   width?: number;
   height?: number;
@@ -325,6 +389,10 @@ function buildCuratedFormats(
 
       const hDiff = (b.height ?? 0) - (a.height ?? 0);
       if (hDiff !== 0) return hDiff;
+
+      const aIsHls = a.protocol === 'm3u8' || a.protocol === 'm3u8_native' ? 1 : 0;
+      const bIsHls = b.protocol === 'm3u8' || b.protocol === 'm3u8_native' ? 1 : 0;
+      if (aIsHls !== bIsHls) return aIsHls - bIsHls;
 
       const aIsH264 = a.vcodec?.includes('h264') || a.vcodec?.includes('avc') ? 1 : 0;
       const bIsH264 = b.vcodec?.includes('h264') || b.vcodec?.includes('avc') ? 1 : 0;
@@ -411,13 +479,17 @@ function buildCuratedFormats(
     const hasAudio = Boolean(f.acodec && f.acodec !== 'none');
     const resText = height > 0 ? `${height}p` : 'Original';
     const qualityTag =
-      height >= 1080
-        ? 'Full HD'
-        : height >= 720
-          ? 'HD'
-          : height > 0
-            ? 'SD'
-            : 'MP4';
+      height >= 2160
+        ? '4K'
+        : height >= 1440
+          ? '2K'
+          : height >= 1080
+            ? 'Full HD'
+            : height >= 720
+              ? 'HD'
+              : height > 0
+                ? 'SD'
+                : 'MP4';
 
     const videoTrackBytes =
       f.filesize ?? f.filesize_approx ?? (f.tbr ? estimateSize(f.tbr) : null);
@@ -932,7 +1004,7 @@ export function createApiApp(): Express {
       }
 
       const binary = await ensureYtDlpBinary();
-      const ffmpegPath = detectFfmpegPath();
+      const ffmpegAvailable = canProvideFfmpeg();
 
       const runAnalyze = async (extraArgs: string[] = []) => {
         const envCtx = getExtractorEnvArgs();
@@ -983,7 +1055,7 @@ export function createApiApp(): Express {
         const { videoFormats, audioFormats } = buildCuratedFormats(
           info,
           platform,
-          Boolean(ffmpegPath)
+          ffmpegAvailable
         );
 
         await enrichDirectFormatSizes(videoFormats);
@@ -1133,17 +1205,23 @@ export function createApiApp(): Express {
           : '192';
       const title = typeof req.query.title === 'string' ? req.query.title : 'AdrTube_Video';
 
-      const ffmpegPath = detectFfmpegPath();
       const safeSelector =
         /^[a-zA-Z0-9_+\[\]<>=/.-]{1,80}$/.test(rawSelector) && !rawSelector.startsWith('-')
           ? rawSelector
           : mode === 'audio'
             ? 'bestaudio/best'
-            : ffmpegPath
+            : canProvideFfmpeg()
               ? 'bestvideo+bestaudio/best'
               : 'best[ext=mp4]/best';
 
-      const binary = await ensureYtDlpBinary();
+      const needsFfmpeg =
+        (mode === 'audio' && rawExt === 'mp3') ||
+        (mode === 'video' && (safeSelector.includes('+') || safeSelector.includes('bestvideo')));
+
+      const [binary, ffmpegPath] = await Promise.all([
+        ensureYtDlpBinary(),
+        needsFfmpeg ? ensureFfmpegBinary() : Promise.resolve(detectFfmpegPath()),
+      ]);
 
       const tmpBase = path.resolve(os.tmpdir());
       const jobDir = path.resolve(tmpBase, `adrtube-${crypto.randomUUID()}`);
