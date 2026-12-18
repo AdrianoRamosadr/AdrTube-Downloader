@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -7,6 +7,8 @@ import {
   Film,
   Loader2,
   Music,
+  Pause,
+  Play,
   X,
 } from 'lucide-react';
 import type { AnalyzedVideo, FormatMode, Platform, VideoFormatOption } from '../types';
@@ -15,6 +17,16 @@ interface VideoInspectorProps {
   video: AnalyzedVideo;
   onDownloadComplete: (video: AnalyzedVideo, format: VideoFormatOption) => void;
   onTrySample?: (platform: 'tiktok' | 'facebook') => void;
+}
+
+interface ResumableDownloadState {
+  format: VideoFormatOption;
+  chunks: Uint8Array[];
+  loadedBytes: number;
+  totalBytes: number | null;
+  etag: string | null;
+  usedDirectUrl: boolean;
+  reason: 'paused' | 'interrupted';
 }
 
 const PLATFORM_LABELS: Record<Platform, string> = {
@@ -31,6 +43,20 @@ function formatBytes(bytes: number | null): string {
     return `${(mb / 1024).toFixed(2)} GB`;
   }
   return `${mb.toFixed(1)} MB`;
+}
+
+function formatSpeed(bytesPerSec: number | null): string | null {
+  if (bytesPerSec === null || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
+    return null;
+  }
+  if (bytesPerSec < 1024) {
+    return `${Math.round(bytesPerSec)} B/s`;
+  }
+  const kb = bytesPerSec / 1024;
+  if (kb < 1024) {
+    return `${Math.round(kb)} KB/s`;
+  }
+  return `${(kb / 1024).toFixed(1)} MB/s`;
 }
 
 function formatViews(views: number | null): string | null {
@@ -55,10 +81,20 @@ export function VideoInspector({
   const [progressInfo, setProgressInfo] = useState<{
     loadedBytes: number;
     totalBytes: number | null;
+    speedBps: number | null;
     phase: 'preparing' | 'streaming' | 'done';
   } | null>(null);
+  const [resumableState, setResumableState] = useState<ResumableDownloadState | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [abortController, setAbortController] = useState<AbortController | null>(null);
+  const abortReasonRef = useRef<'pause' | 'cancel' | null>(null);
+
+  useEffect(() => {
+    setThumbFailed(false);
+    setResumableState(null);
+    setProgressInfo(null);
+    setDownloadError(null);
+  }, [video.id, video.webpageUrl]);
 
   const hasAudioOptions = video.audioFormats.length > 0;
   const effectiveMode: FormatMode = mode === 'audio' && hasAudioOptions ? 'audio' : 'video';
@@ -68,25 +104,76 @@ export function VideoInspector({
     ? `/api/thumbnail?url=${encodeURIComponent(video.thumbnailUrl)}`
     : null;
 
-  async function handleStartDownload(format: VideoFormatOption) {
+  function buildProxyUrl(format: VideoFormatOption): string {
+    const params = new URLSearchParams({
+      url: video.webpageUrl,
+      mode: format.mode,
+      selector: format.qualitySelector,
+      ext: format.ext,
+      title: video.title,
+    });
+    if (format.bitrate) {
+      params.set('bitrate', format.bitrate);
+    }
+    return `/api/download?${params.toString()}`;
+  }
+
+  async function handleStartDownload(
+    format: VideoFormatOption,
+    resume?: ResumableDownloadState
+  ) {
     if (activeDownloadId) return;
 
     const controller = new AbortController();
+    abortReasonRef.current = null;
     setAbortController(controller);
     setActiveDownloadId(format.id);
     setDownloadError(null);
-    setProgressInfo({ loadedBytes: 0, totalBytes: format.filesizeBytes, phase: 'preparing' });
+    setResumableState(null);
+
+    let chunks: Uint8Array[] = resume ? [...resume.chunks] : [];
+    let loadedBytes = resume ? resume.loadedBytes : 0;
+    let totalBytes: number | null = resume?.totalBytes ?? format.filesizeBytes;
+    let currentEtag: string | null = resume?.etag ?? null;
+    let usedDirectUrl = resume?.usedDirectUrl ?? false;
+
+    setProgressInfo({
+      loadedBytes,
+      totalBytes,
+      speedBps: null,
+      phase: loadedBytes > 0 ? 'streaming' : 'preparing',
+    });
 
     try {
       let response: Response | null = null;
 
-      if (format.directUrl) {
+      if (resume && resume.usedDirectUrl && format.directUrl) {
+        try {
+          const directResumeResp = await fetch(format.directUrl, {
+            headers: { Range: `bytes=${loadedBytes}-` },
+            signal: controller.signal,
+          });
+          if (directResumeResp.ok && directResumeResp.body) {
+            response = directResumeResp;
+            usedDirectUrl = true;
+          }
+        } catch (directErr) {
+          if (directErr instanceof DOMException && directErr.name === 'AbortError') {
+            throw directErr;
+          }
+          // CORS blocked Range preflight on CDN; reset and restart cleanly below
+          chunks = [];
+          loadedBytes = 0;
+          currentEtag = null;
+        }
+      } else if (!resume && format.directUrl) {
         try {
           const directResp = await fetch(format.directUrl, {
             signal: controller.signal,
           });
           if (directResp.ok && directResp.body) {
             response = directResp;
+            usedDirectUrl = true;
           }
         } catch (directErr) {
           if (directErr instanceof DOMException && directErr.name === 'AbortError') {
@@ -97,18 +184,17 @@ export function VideoInspector({
       }
 
       if (!response) {
-        const params = new URLSearchParams({
-          url: video.webpageUrl,
-          mode: format.mode,
-          selector: format.qualitySelector,
-          ext: format.ext,
-          title: video.title,
-        });
-        if (format.bitrate) {
-          params.set('bitrate', format.bitrate);
+        usedDirectUrl = false;
+        const headers: Record<string, string> = {};
+        if (loadedBytes > 0) {
+          headers.Range = `bytes=${loadedBytes}-`;
+          if (currentEtag) {
+            headers['If-Range'] = `"${currentEtag}"`;
+          }
         }
 
-        response = await fetch(`/api/download?${params.toString()}`, {
+        response = await fetch(buildProxyUrl(format), {
+          headers,
           signal: controller.signal,
         });
       }
@@ -124,16 +210,38 @@ export function VideoInspector({
         throw new Error(errMessage);
       }
 
+      if (loadedBytes > 0 && response.status !== 206) {
+        // Server returned full 200 stream instead of 206 Partial Content; restart cleanly from 0
+        chunks = [];
+        loadedBytes = 0;
+      }
+
+      const respEtag = response.headers.get('ETag')?.replace(/"/g, '').trim() || null;
+      if (respEtag) {
+        currentEtag = respEtag;
+      }
+
+      const contentRange = response.headers.get('Content-Range');
+      const rangeTotalMatch = contentRange?.match(/\/(\d+)$/);
       const headerLength = response.headers.get('Content-Length');
-      const totalBytes = headerLength ? Number(headerLength) : format.filesizeBytes;
+      const mediaSizeHeader = response.headers.get('X-Media-Size');
+
+      if (rangeTotalMatch) {
+        totalBytes = Number(rangeTotalMatch[1]);
+      } else if (mediaSizeHeader && Number(mediaSizeHeader) > 0) {
+        totalBytes = Number(mediaSizeHeader);
+      } else if (headerLength && Number(headerLength) > 0) {
+        totalBytes = loadedBytes + Number(headerLength);
+      }
 
       if (!response.body) {
         throw new Error('O navegador não recebeu o fluxo de mídia do servidor.');
       }
 
       const reader = response.body.getReader();
-      const chunks: BlobPart[] = [];
-      let loadedBytes = 0;
+      let sampleBytes = 0;
+      let lastSampleAt = performance.now();
+      let smoothedSpeed: number | null = null;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -141,9 +249,25 @@ export function VideoInspector({
         if (value) {
           chunks.push(value);
           loadedBytes += value.byteLength;
+          sampleBytes += value.byteLength;
+
+          const now = performance.now();
+          const elapsed = now - lastSampleAt;
+          if (elapsed >= 300 || smoothedSpeed === null) {
+            const safeElapsed = Math.max(elapsed, 40);
+            const instantBps = (sampleBytes * 1000) / safeElapsed;
+            smoothedSpeed =
+              smoothedSpeed === null
+                ? instantBps
+                : smoothedSpeed * 0.45 + instantBps * 0.55;
+            sampleBytes = 0;
+            lastSampleAt = now;
+          }
+
           setProgressInfo({
             loadedBytes,
             totalBytes: totalBytes && Number.isFinite(totalBytes) ? totalBytes : null,
+            speedBps: smoothedSpeed,
             phase: 'streaming',
           });
         }
@@ -155,7 +279,7 @@ export function VideoInspector({
           : format.ext === 'm4a'
             ? 'audio/mp4'
             : 'video/mp4';
-      const blob = new Blob(chunks, { type: mimeType });
+      const blob = new Blob(chunks as BlobPart[], { type: mimeType });
       const blobUrl = URL.createObjectURL(blob);
 
       const safeBase =
@@ -171,29 +295,72 @@ export function VideoInspector({
       anchor.remove();
       setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
 
+      setResumableState(null);
       setProgressInfo({
         loadedBytes,
         totalBytes: loadedBytes,
+        speedBps: null,
         phase: 'done',
       });
       onDownloadComplete(video, format);
     } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
+
+      if (isAbort && abortReasonRef.current === 'cancel') {
+        setResumableState(null);
+        setProgressInfo(null);
         setDownloadError('Download cancelado.');
+      } else if (isAbort && abortReasonRef.current === 'pause' && loadedBytes > 0) {
+        setResumableState({
+          format,
+          chunks,
+          loadedBytes,
+          totalBytes,
+          etag: currentEtag,
+          usedDirectUrl,
+          reason: 'paused',
+        });
+        setProgressInfo(null);
+      } else if (loadedBytes > 0) {
+        setResumableState({
+          format,
+          chunks,
+          loadedBytes,
+          totalBytes,
+          etag: currentEtag,
+          usedDirectUrl,
+          reason: 'interrupted',
+        });
+        setProgressInfo(null);
+        setDownloadError(
+          `Conexão interrompida em ${formatBytes(loadedBytes)}. Clique em Retomar para continuar de onde parou.`
+        );
       } else {
+        setProgressInfo(null);
         setDownloadError(
           err instanceof Error ? err.message : 'Erro inesperado durante o download.'
         );
       }
-      setProgressInfo(null);
     } finally {
+      abortReasonRef.current = null;
       setActiveDownloadId(null);
       setAbortController(null);
     }
   }
 
-  function handleCancelDownload() {
+  function handlePauseDownload() {
+    abortReasonRef.current = 'pause';
     abortController?.abort();
+  }
+
+  function handleCancelDownload() {
+    abortReasonRef.current = 'cancel';
+    abortController?.abort();
+  }
+
+  function handleDiscardResumable() {
+    setResumableState(null);
+    setDownloadError(null);
   }
 
   return (
@@ -264,9 +431,11 @@ export function VideoInspector({
                   Formatos disponíveis
                 </h4>
                 <p className="mt-0.5 text-xs text-[#94A3B8]">
-                  {hasAudioOptions
-                    ? 'Escolha a resolução em MP4 ou extraia apenas a faixa de áudio.'
-                    : 'Escolha a qualidade em MP4 disponível para download direto.'}
+                  {effectiveMode === 'audio'
+                    ? 'O áudio inclui a capa do vídeo incorporada automaticamente no arquivo.'
+                    : hasAudioOptions
+                      ? 'Escolha a resolução em MP4 ou extraia o áudio com a capa do vídeo.'
+                      : 'Escolha a qualidade em MP4 disponível para download direto.'}
                 </p>
               </div>
 
@@ -343,6 +512,7 @@ export function VideoInspector({
             <div className="mt-3 sm:mt-4 divide-y divide-white/10">
               {formats.map((format) => {
                 const isDownloading = activeDownloadId === format.id;
+                const isResumable = !isDownloading && resumableState?.format.id === format.id;
                 const pct =
                   isDownloading && progressInfo?.totalBytes
                     ? Math.min(
@@ -350,13 +520,14 @@ export function VideoInspector({
                         Math.round((progressInfo.loadedBytes / progressInfo.totalBytes) * 100)
                       )
                     : null;
+                const speedText = isDownloading ? formatSpeed(progressInfo?.speedBps ?? null) : null;
 
                 return (
                   <div
                     key={format.id}
                     className="flex flex-col xs:flex-row sm:flex-row sm:items-center justify-between gap-3 sm:gap-4 py-3.5 px-2 -mx-2 rounded-lg hover:bg-white/[0.02] transition-colors"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2.5">
                         <span className="font-medium text-sm text-white truncate">
                           {format.label}
@@ -375,31 +546,84 @@ export function VideoInspector({
                         )}
                         <span aria-hidden="true">·</span>
                         <span>{formatBytes(format.filesizeBytes)}</span>
-                        {format.needsMerge && format.mode === 'video' && (
+                        {format.mode === 'audio' ? (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span>Áudio integrado</span>
+                            <span>Capa incluída</span>
                           </>
+                        ) : (
+                          format.needsMerge && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>Áudio integrado</span>
+                            </>
+                          )
                         )}
                       </div>
+
+                      {isDownloading && progressInfo?.phase === 'streaming' && pct !== null && (
+                        <div className="mt-2 h-1 w-full max-w-[260px] overflow-hidden rounded-full bg-white/10">
+                          <div
+                            className="h-full bg-[#E11D48] transition-[width] duration-200"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex items-center justify-end gap-2 shrink-0">
                       {isDownloading ? (
-                        <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-                          <span className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#1F2430] px-3.5 py-2.5 sm:py-2 font-mono text-xs text-white tabular-nums whitespace-nowrap flex-1 sm:flex-initial">
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E11D48]" />
-                            {progressInfo?.phase === 'preparing'
-                              ? 'Preparando...'
-                              : pct !== null
-                                ? `${pct}%`
-                                : formatBytes(progressInfo?.loadedBytes ?? 0)}
+                        <div className="flex items-center gap-1.5 w-full sm:w-auto justify-end">
+                          <span className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#1F2430] px-3 py-2.5 sm:py-2 font-mono text-xs text-white tabular-nums whitespace-nowrap flex-1 sm:flex-initial">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E11D48] shrink-0" />
+                            {progressInfo?.phase === 'preparing' ? (
+                              <span>Preparando...</span>
+                            ) : (
+                              <span>
+                                {pct !== null
+                                  ? `${pct}%`
+                                  : formatBytes(progressInfo?.loadedBytes ?? 0)}
+                                {speedText ? ` · ${speedText}` : ''}
+                              </span>
+                            )}
                           </span>
+                          {progressInfo?.phase === 'streaming' && (
+                            <button
+                              type="button"
+                              onClick={handlePauseDownload}
+                              title="Pausar download"
+                              aria-label="Pausar download"
+                              className="inline-flex h-10 w-10 sm:h-9 sm:w-9 items-center justify-center rounded-lg border border-white/10 text-[#CBD5E1] hover:text-white hover:bg-white/5 transition-colors cursor-pointer shrink-0"
+                            >
+                              <Pause className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={handleCancelDownload}
                             title="Cancelar download"
                             aria-label="Cancelar download"
+                            className="inline-flex h-10 w-10 sm:h-9 sm:w-9 items-center justify-center rounded-lg border border-white/10 text-[#94A3B8] hover:text-white hover:bg-white/5 transition-colors cursor-pointer shrink-0"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        </div>
+                      ) : isResumable && resumableState ? (
+                        <div className="flex items-center gap-1.5 w-full sm:w-auto justify-end">
+                          <button
+                            type="button"
+                            disabled={Boolean(activeDownloadId)}
+                            onClick={() => handleStartDownload(format, resumableState)}
+                            className="inline-flex flex-1 sm:flex-initial items-center justify-center gap-2 rounded-lg bg-[#E11D48] px-3.5 py-2.5 sm:py-2 text-xs font-semibold text-white hover:bg-[#BE123C] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[42px] sm:min-h-[36px] tabular-nums"
+                          >
+                            <Play className="h-3.5 w-3.5" />
+                            <span>Retomar ({formatBytes(resumableState.loadedBytes)})</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDiscardResumable}
+                            title="Descartar progresso salvo"
+                            aria-label="Descartar progresso salvo"
                             className="inline-flex h-10 w-10 sm:h-9 sm:w-9 items-center justify-center rounded-lg border border-white/10 text-[#94A3B8] hover:text-white hover:bg-white/5 transition-colors cursor-pointer shrink-0"
                           >
                             <X className="h-4 w-4" />
@@ -424,16 +648,36 @@ export function VideoInspector({
             )}
           </div>
 
-          {(downloadError || progressInfo?.phase === 'done') && (
+          {(downloadError || resumableState?.reason === 'paused' || progressInfo?.phase === 'done') && (
             <div className="mt-4 pt-3 border-t border-white/10">
               {downloadError && (
-                <div className="flex items-center gap-2 text-xs text-rose-300">
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
-                  <span>{downloadError}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-rose-300">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                    <span>{downloadError}</span>
+                  </div>
+                  {resumableState && !activeDownloadId && (
+                    <button
+                      type="button"
+                      onClick={() => handleStartDownload(resumableState.format, resumableState)}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-white/10 px-2.5 py-1 text-xs font-medium text-white hover:bg-white/15 transition-colors cursor-pointer shrink-0"
+                    >
+                      <Play className="h-3 w-3" />
+                      <span>Retomar agora</span>
+                    </button>
+                  )}
+                </div>
+              )}
+              {!downloadError && resumableState?.reason === 'paused' && (
+                <div className="flex items-center gap-2 text-xs text-amber-200 tabular-nums">
+                  <Pause className="h-4 w-4 shrink-0 text-amber-400" />
+                  <span>
+                    Download pausado em {formatBytes(resumableState.loadedBytes)}. Clique em Retomar para continuar de onde parou.
+                  </span>
                 </div>
               )}
               {!downloadError && progressInfo?.phase === 'done' && (
-                <div className="flex items-center gap-2 text-xs text-emerald-300">
+                <div className="flex items-center gap-2 text-xs text-emerald-300 tabular-nums">
                   <Check className="h-4 w-4 shrink-0 text-emerald-400" />
                   <span>
                     Download concluído ({formatBytes(progressInfo.loadedBytes)}). Arquivo salvo no seu dispositivo.

@@ -19,7 +19,18 @@ const FFMPEG_TMP_PATH = path.resolve(
   os.tmpdir(),
   process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
 );
+const DOWNLOAD_CACHE_DIR = path.resolve(os.tmpdir(), 'adrtube-dl-cache');
+const DOWNLOAD_CACHE_TTL_MS = 15 * 60 * 1000;
 
+interface CachedMediaResult {
+  cacheDir: string;
+  filePath: string;
+  actualExt: string;
+  size: number;
+  etag: string;
+}
+
+const pendingExtractions = new Map<string, Promise<CachedMediaResult>>();
 let ffmpegInstallPromise: Promise<string | undefined> | null = null;
 
 function detectFfmpegPath(): string | undefined {
@@ -1190,10 +1201,83 @@ export function createApiApp(): Express {
     }
   });
 
-  app.get('/api/download', async (req: Request, res: Response) => {
-    let workDir: string | null = null;
-    let cleanupCookies: (() => void) | null = null;
+  const pruneDownloadCache = () => {
+    try {
+      if (!fs.existsSync(DOWNLOAD_CACHE_DIR)) return;
+      const now = Date.now();
+      const entries = fs.readdirSync(DOWNLOAD_CACHE_DIR, { withFileTypes: true });
+      const aged: Array<{ dir: string; mtimeMs: number }> = [];
 
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const fullDir = path.join(DOWNLOAD_CACHE_DIR, entry.name);
+        try {
+          const st = fs.statSync(fullDir);
+          if (now - st.mtimeMs > DOWNLOAD_CACHE_TTL_MS) {
+            fs.rmSync(fullDir, { recursive: true, force: true });
+          } else {
+            aged.push({ dir: fullDir, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (aged.length > 4) {
+        aged.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        for (const old of aged.slice(0, aged.length - 4)) {
+          fs.rmSync(old.dir, { recursive: true, force: true });
+        }
+      }
+    } catch {
+      // ignore cache prune error
+    }
+  };
+
+  const readCachedMedia = (cacheDir: string): CachedMediaResult | null => {
+    const metaPath = path.join(cacheDir, 'meta.json');
+    if (!fs.existsSync(metaPath)) return null;
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+        filename: string;
+        actualExt: string;
+        size: number;
+        etag: string;
+      };
+      const filePath = path.resolve(cacheDir, meta.filename);
+      if (!filePath.startsWith(cacheDir + path.sep) || !fs.existsSync(filePath)) {
+        return null;
+      }
+      const stat = fs.statSync(filePath);
+      if (stat.size <= 0) return null;
+      return {
+        cacheDir,
+        filePath,
+        actualExt: meta.actualExt,
+        size: stat.size,
+        etag: meta.etag,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const parseByteRange = (
+    rangeHeader: string | undefined,
+    totalSize: number
+  ): { start: number; end: number } | null => {
+    if (!rangeHeader || totalSize <= 0) return null;
+    const match = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim());
+    if (!match) return null;
+    const start = Number(match[1]);
+    const end = match[2] ? Math.min(Number(match[2]), totalSize - 1) : totalSize - 1;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
+      return null;
+    }
+    return { start, end };
+  };
+
+  app.get('/api/download', async (req: Request, res: Response) => {
     try {
       const { url, platform } = validateAndClassifyUrl(req.query.url);
       const mode = req.query.mode === 'audio' ? 'audio' : 'video';
@@ -1214,187 +1298,307 @@ export function createApiApp(): Express {
               ? 'bestvideo+bestaudio/best'
               : 'best[ext=mp4]/best';
 
-      const needsFfmpeg =
-        (mode === 'audio' && rawExt === 'mp3') ||
-        (mode === 'video' && (safeSelector.includes('+') || safeSelector.includes('bestvideo')));
+      const cacheKey = crypto
+        .createHash('sha256')
+        .update(`${url}|${mode}|${safeSelector}|${rawExt}|${rawBitrate}`)
+        .digest('hex')
+        .slice(0, 24);
 
-      const [binary, ffmpegPath] = await Promise.all([
-        ensureYtDlpBinary(),
-        needsFfmpeg ? ensureFfmpegBinary() : Promise.resolve(detectFfmpegPath()),
-      ]);
+      fs.mkdirSync(DOWNLOAD_CACHE_DIR, { recursive: true });
+      pruneDownloadCache();
 
-      const tmpBase = path.resolve(os.tmpdir());
-      const jobDir = path.resolve(tmpBase, `adrtube-${crypto.randomUUID()}`);
-      if (!jobDir.startsWith(tmpBase + path.sep)) {
-        res.status(500).json({ error: 'Erro interno ao alocar diretório temporário.' });
+      const cacheDir = path.resolve(DOWNLOAD_CACHE_DIR, cacheKey);
+      if (!cacheDir.startsWith(DOWNLOAD_CACHE_DIR + path.sep)) {
+        res.status(500).json({ error: 'Erro interno ao alocar diretório de cache.' });
         return;
       }
-      fs.mkdirSync(jobDir, { recursive: true });
-      workDir = jobDir;
 
-      const outputTemplate = path.join(jobDir, 'media.%(ext)s');
-      const envCtx = getExtractorEnvArgs();
-      cleanupCookies = envCtx.cleanup;
-      const { args: envArgs, hasCookies } = envCtx;
-      const args: string[] = [
-        '--no-playlist',
-        '--no-warnings',
-        '--no-check-certificates',
-        '--js-runtimes',
-        `node:${process.execPath}`,
-        ...envArgs,
-      ];
+      let prepared = readCachedMedia(cacheDir);
 
-      if (ffmpegPath) {
-        args.push('--ffmpeg-location', ffmpegPath);
-      }
+      if (!prepared) {
+        let inflight = pendingExtractions.get(cacheKey);
+        if (!inflight) {
+          inflight = (async (): Promise<CachedMediaResult> => {
+            let jobWorkDir: string | null = null;
+            let jobCleanupCookies: (() => void) | null = null;
 
-      if (mode === 'audio') {
-        if (rawExt === 'm4a' || !ffmpegPath) {
-          args.push('-f', safeSelector);
-        } else {
-          const qualityArg = rawBitrate === '320' ? '0' : rawBitrate === '192' ? '2' : '5';
-          args.push('-f', safeSelector, '-x', '--audio-format', 'mp3', '--audio-quality', qualityArg);
-        }
-      } else if (ffmpegPath) {
-        args.push('-f', safeSelector, '--merge-output-format', 'mp4', '-S', 'ext:mp4:m4a');
-      } else {
-        args.push('-f', safeSelector, '-S', 'ext:mp4:m4a');
-      }
+            try {
+              const needsFfmpeg =
+                mode === 'audio' ||
+                (mode === 'video' && (safeSelector.includes('+') || safeSelector.includes('bestvideo')));
 
-      args.push('-o', outputTemplate, '--', url);
+              const [binary, ffmpegPath] = await Promise.all([
+                ensureYtDlpBinary(),
+                needsFfmpeg ? ensureFfmpegBinary() : Promise.resolve(detectFfmpegPath()),
+              ]);
 
-      const child = spawn(binary, args, { shell: false });
-      let stderrLog = '';
-      child.stderr.on('data', (chunk: Buffer) => {
-        if (stderrLog.length < 4000) {
-          stderrLog += chunk.toString();
-        }
-      });
+              const tmpBase = path.resolve(os.tmpdir());
+              const jobDir = path.resolve(tmpBase, `adrtube-${crypto.randomUUID()}`);
+              if (!jobDir.startsWith(tmpBase + path.sep)) {
+                throw new Error('Erro interno ao alocar diretório temporário.');
+              }
+              fs.mkdirSync(jobDir, { recursive: true });
+              jobWorkDir = jobDir;
 
-      req.on('close', () => {
-        if (!child.killed) {
-          child.kill('SIGTERM');
-        }
-      });
+              const outputTemplate = path.join(jobDir, 'media.%(ext)s');
+              const envCtx = getExtractorEnvArgs();
+              jobCleanupCookies = envCtx.cleanup;
+              const { args: envArgs, hasCookies } = envCtx;
+            const args: string[] = [
+              '--no-playlist',
+              '--no-warnings',
+              '--no-check-certificates',
+              '--js-runtimes',
+              `node:${process.execPath}`,
+              ...envArgs,
+            ];
 
-      try {
-        await new Promise<void>((resolve, reject) => {
-          child.on('error', reject);
-          child.on('close', (code) => {
-            if (code === 0) {
-              resolve();
-            } else {
-              reject(new Error(stderrLog || `yt-dlp encerrou com código ${code}`));
+            if (ffmpegPath) {
+              args.push('--ffmpeg-location', ffmpegPath);
             }
-          });
-        });
-      } catch (ytDlpErr) {
-        if (platform === 'youtube') {
-          if (/Sign in to confirm|not a bot|LOGIN_REQUIRED|cookies/i.test(stderrLog)) {
-            throw new Error(
-              hasCookies
-                ? 'Os cookies configurados em YT_DLP_COOKIES expiraram ou exigem renovação para baixar do YouTube.'
-                : 'Configure a variável YT_DLP_COOKIES no servidor para autorizar o download no YouTube.'
+
+            if (mode === 'audio') {
+              if (rawExt === 'm4a' || !ffmpegPath) {
+                args.push('-f', safeSelector);
+                if (ffmpegPath) {
+                  args.push('--write-thumbnail', '--convert-thumbnails', 'jpg', '--add-metadata');
+                }
+              } else {
+                const qualityArg = rawBitrate === '320' ? '0' : rawBitrate === '192' ? '2' : '5';
+                args.push(
+                  '-f',
+                  safeSelector,
+                  '-x',
+                  '--audio-format',
+                  'mp3',
+                  '--audio-quality',
+                  qualityArg,
+                  '--embed-thumbnail',
+                  '--add-metadata'
+                );
+              }
+            } else if (ffmpegPath) {
+              args.push('-f', safeSelector, '--merge-output-format', 'mp4', '-S', 'ext:mp4:m4a');
+            } else {
+              args.push('-f', safeSelector, '-S', 'ext:mp4:m4a');
+            }
+
+            args.push('-o', outputTemplate, '--', url);
+
+            const child = spawn(binary, args, { shell: false });
+            let stderrLog = '';
+            child.stderr.on('data', (chunk: Buffer) => {
+              if (stderrLog.length < 4000) {
+                stderrLog += chunk.toString();
+              }
+            });
+
+            try {
+              await new Promise<void>((resolve, reject) => {
+                child.on('error', reject);
+                child.on('close', (code) => {
+                  if (code === 0) {
+                    resolve();
+                  } else {
+                    reject(new Error(stderrLog || `yt-dlp encerrou com código ${code}`));
+                  }
+                });
+              });
+            } catch (ytDlpErr) {
+              if (platform === 'youtube') {
+                if (/Sign in to confirm|not a bot|LOGIN_REQUIRED|cookies/i.test(stderrLog)) {
+                  throw new Error(
+                    hasCookies
+                      ? 'Os cookies configurados em YT_DLP_COOKIES expiraram ou exigem renovação para baixar do YouTube.'
+                      : 'Configure a variável YT_DLP_COOKIES no servidor para autorizar o download no YouTube.'
+                  );
+                }
+                throw ytDlpErr;
+              }
+
+              // Fallback stream proxy for TikTok/Instagram when yt-dlp fails
+              let fallbackStreamUrl: string | null = null;
+              if (platform === 'tiktok') {
+                const tikwm = await fetchTikTokViaTikwm(url);
+                const match =
+                  mode === 'audio' ? tikwm?.audioFormats[0] : tikwm?.videoFormats[0];
+                fallbackStreamUrl = match?.directUrl ?? null;
+              } else if (platform === 'instagram') {
+                const ig = await fetchInstagramEmbedFallback(url);
+                fallbackStreamUrl = ig?.videoFormats[0]?.directUrl ?? null;
+              }
+
+              if (!fallbackStreamUrl) {
+                throw ytDlpErr;
+              }
+
+              const safeUrl = isSafeDirectCdnUrl(fallbackStreamUrl);
+              if (!safeUrl) {
+                throw ytDlpErr;
+              }
+
+              const upstream = await fetch(safeUrl, { signal: AbortSignal.timeout(25000) });
+              if (!upstream.ok || !upstream.body) {
+                throw ytDlpErr;
+              }
+
+              const ext = mode === 'audio' ? 'mp3' : 'mp4';
+              const fallbackPath = path.join(jobDir, `media.${ext}`);
+              const bodyStream = Readable.fromWeb(
+                upstream.body as unknown as import('node:stream/web').ReadableStream
+              );
+              await pipeline(bodyStream, fs.createWriteStream(fallbackPath));
+            }
+
+            const imageExts = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+            const allFiles = fs
+              .readdirSync(jobDir)
+              .filter((f) => !f.endsWith('.part') && !f.endsWith('.ytdl'));
+            const mediaFiles = allFiles.filter(
+              (f) => !imageExts.has(path.extname(f).toLowerCase())
             );
-          }
-          throw ytDlpErr;
-        }
-        // Fallback stream proxy for TikTok/Instagram when yt-dlp fails
-        let fallbackStreamUrl: string | null = null;
-        if (platform === 'tiktok') {
-          const tikwm = await fetchTikTokViaTikwm(url);
-          const match =
-            mode === 'audio' ? tikwm?.audioFormats[0] : tikwm?.videoFormats[0];
-          fallbackStreamUrl = match?.directUrl ?? null;
-        } else if (platform === 'instagram') {
-          const ig = await fetchInstagramEmbedFallback(url);
-          fallbackStreamUrl = ig?.videoFormats[0]?.directUrl ?? null;
+            const coverFile = allFiles.find((f) =>
+              imageExts.has(path.extname(f).toLowerCase())
+            );
+
+            if (mediaFiles.length === 0) {
+              throw new Error('Nenhum arquivo de mídia foi gerado após a extração.');
+            }
+
+            let targetFile = path.resolve(jobDir, mediaFiles[0]);
+            if (!targetFile.startsWith(jobDir + path.sep)) {
+              throw new Error('Caminho de arquivo inválido.');
+            }
+
+            // Embed cover art manually for M4A (or non-MP3 audio) using FFmpeg when thumbnail was downloaded
+            if (mode === 'audio' && ffmpegPath && coverFile) {
+              const extLower = path.extname(targetFile).toLowerCase();
+              const coverPath = path.resolve(jobDir, coverFile);
+              if (extLower === '.m4a' || extLower === '.mp4') {
+                const muxedPath = path.resolve(jobDir, `covered${extLower}`);
+                try {
+                  await execFileAsync(
+                    ffmpegPath,
+                    [
+                      '-y',
+                      '-i',
+                      targetFile,
+                      '-i',
+                      coverPath,
+                      '-map',
+                      '0:a',
+                      '-map',
+                      '1:v',
+                      '-c:a',
+                      'copy',
+                      '-c:v',
+                      'mjpeg',
+                      '-disposition:v:0',
+                      'attached_pic',
+                      muxedPath,
+                    ],
+                    { timeout: 15000 }
+                  );
+                  if (fs.existsSync(muxedPath) && fs.statSync(muxedPath).size > 0) {
+                    fs.rmSync(targetFile, { force: true });
+                    targetFile = muxedPath;
+                  }
+                } catch {
+                  // Keep audio file cleanly even if cover attachment fails
+                }
+              }
+            }
+
+            const stat = fs.statSync(targetFile);
+            const actualExt = path.extname(targetFile).replace('.', '') || rawExt;
+            const cachedFilename = `media.${actualExt}`;
+
+            if (fs.existsSync(cacheDir)) {
+              fs.rmSync(cacheDir, { recursive: true, force: true });
+            }
+            fs.mkdirSync(cacheDir, { recursive: true });
+            const cachedFilePath = path.join(cacheDir, cachedFilename);
+            fs.renameSync(targetFile, cachedFilePath);
+
+            const etag = `${cacheKey}-${stat.size}-${Math.floor(stat.mtimeMs)}`;
+            fs.writeFileSync(
+              path.join(cacheDir, 'meta.json'),
+              JSON.stringify({
+                filename: cachedFilename,
+                actualExt,
+                size: stat.size,
+                etag,
+              })
+            );
+
+              return {
+                cacheDir,
+                filePath: cachedFilePath,
+                actualExt,
+                size: stat.size,
+                etag,
+              };
+            } finally {
+              if (jobWorkDir && fs.existsSync(jobWorkDir)) {
+                fs.rmSync(jobWorkDir, { recursive: true, force: true });
+              }
+              jobCleanupCookies?.();
+            }
+          })().finally(() => {
+            pendingExtractions.delete(cacheKey);
+          });
+
+          pendingExtractions.set(cacheKey, inflight);
         }
 
-        if (!fallbackStreamUrl) {
-          throw ytDlpErr;
-        }
-
-        const safeUrl = isSafeDirectCdnUrl(fallbackStreamUrl);
-        if (!safeUrl) {
-          throw ytDlpErr;
-        }
-
-        const upstream = await fetch(safeUrl, { signal: AbortSignal.timeout(25000) });
-        if (!upstream.ok || !upstream.body) {
-          throw ytDlpErr;
-        }
-
-        const ext = mode === 'audio' ? 'mp3' : 'mp4';
-        const downloadName = sanitizeFilename(title, ext);
-        res.setHeader('Content-Type', mode === 'audio' ? 'audio/mpeg' : 'video/mp4');
-        const contentLen = upstream.headers.get('content-length');
-        if (contentLen) res.setHeader('Content-Length', contentLen);
-        res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
-
-        if (workDir && fs.existsSync(workDir)) {
-          fs.rmSync(workDir, { recursive: true, force: true });
-          workDir = null;
-        }
-        cleanupCookies?.();
-        cleanupCookies = null;
-
-        const { Readable } = await import('node:stream');
-        const nodeStream = Readable.fromWeb(
-          upstream.body as unknown as import('node:stream/web').ReadableStream
-        );
-        nodeStream.pipe(res);
-        return;
+        prepared = await inflight;
       }
 
-      const files = fs
-        .readdirSync(jobDir)
-        .filter((f) => !f.endsWith('.part') && !f.endsWith('.ytdl'));
-      if (files.length === 0) {
-        throw new Error('Nenhum arquivo de mídia foi gerado após a extração.');
-      }
-
-      const targetFile = path.resolve(jobDir, files[0]);
-      if (!targetFile.startsWith(jobDir + path.sep)) {
-        throw new Error('Caminho de arquivo inválido.');
-      }
-
-      const stat = fs.statSync(targetFile);
-      const actualExt = path.extname(targetFile).replace('.', '') || rawExt;
-      const downloadName = sanitizeFilename(title, actualExt);
+      const downloadName = sanitizeFilename(title, prepared.actualExt);
       const contentType =
-        actualExt === 'mp3'
+        prepared.actualExt === 'mp3'
           ? 'audio/mpeg'
-          : actualExt === 'm4a'
+          : prepared.actualExt === 'm4a'
             ? 'audio/mp4'
-            : actualExt === 'webm'
+            : prepared.actualExt === 'webm'
               ? 'video/webm'
               : 'video/mp4';
 
+      const ifRange = typeof req.headers['if-range'] === 'string'
+        ? req.headers['if-range'].replace(/"/g, '').trim()
+        : null;
+      const canUseRange = !ifRange || ifRange === prepared.etag;
+      const byteRange = canUseRange
+        ? parseByteRange(req.headers.range, prepared.size)
+        : null;
+
       res.setHeader('Content-Type', contentType);
-      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('ETag', `"${prepared.etag}"`);
+      res.setHeader('X-Media-Size', String(prepared.size));
       res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Content-Length, Content-Range, Accept-Ranges, ETag, X-Media-Size'
+      );
 
-      const cleanup = () => {
-        if (workDir && fs.existsSync(workDir)) {
-          fs.rmSync(workDir, { recursive: true, force: true });
-          workDir = null;
-        }
-        cleanupCookies?.();
-        cleanupCookies = null;
-      };
+      if (byteRange) {
+        const chunkLen = byteRange.end - byteRange.start + 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${byteRange.start}-${byteRange.end}/${prepared.size}`);
+        res.setHeader('Content-Length', String(chunkLen));
+        const stream = fs.createReadStream(prepared.filePath, {
+          start: byteRange.start,
+          end: byteRange.end,
+        });
+        stream.pipe(res);
+        return;
+      }
 
-      const stream = fs.createReadStream(targetFile);
-      stream.on('end', cleanup);
-      stream.on('error', cleanup);
-      res.on('close', cleanup);
+      res.setHeader('Content-Length', String(prepared.size));
+      const stream = fs.createReadStream(prepared.filePath);
       stream.pipe(res);
     } catch (err: unknown) {
-      if (workDir && fs.existsSync(workDir)) {
-        fs.rmSync(workDir, { recursive: true, force: true });
-      }
-      cleanupCookies?.();
       if (!res.headersSent) {
         const message = err instanceof Error ? err.message : 'Erro ao processar o download.';
         res.status(400).json({ error: message });
