@@ -24,8 +24,14 @@ const FFMPEG_TMP_PATH = path.resolve(
   os.tmpdir(),
   process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg'
 );
+const IS_VERCEL = Boolean(process.env.VERCEL);
 const DOWNLOAD_CACHE_DIR = path.resolve(os.tmpdir(), 'adrtube-dl-cache');
-const DOWNLOAD_CACHE_TTL_MS = 15 * 60 * 1000;
+const DOWNLOAD_CACHE_TTL_MS = IS_VERCEL ? 5 * 60 * 1000 : 15 * 60 * 1000;
+const DOWNLOAD_CACHE_MAX_FILES = IS_VERCEL ? 1 : 2;
+const DOWNLOAD_CACHE_MAX_TOTAL_BYTES = (IS_VERCEL ? 90 : 160) * 1024 * 1024;
+const DOWNLOAD_CACHE_MAX_SINGLE_FILE_BYTES = (IS_VERCEL ? 75 : 120) * 1024 * 1024;
+const MIN_FREE_TMP_BYTES_FOR_DOWNLOAD = (IS_VERCEL ? 220 : 250) * 1024 * 1024;
+const ORPHAN_TMP_AGE_MS = 3 * 60 * 1000;
 
 interface CachedMediaResult {
   cacheDir: string;
@@ -33,10 +39,109 @@ interface CachedMediaResult {
   actualExt: string;
   size: number;
   etag: string;
+  ephemeral?: boolean;
+  cleanupDir?: string;
 }
 
 const pendingExtractions = new Map<string, Promise<CachedMediaResult>>();
+const activeJobDirs = new Set<string>();
 let ffmpegInstallPromise: Promise<string | undefined> | null = null;
+
+function isNoSpaceError(err: unknown): boolean {
+  const msg = err instanceof Error ? `${err.message} ${(err as { code?: string; stderr?: string }).code ?? ''} ${(err as { stderr?: string }).stderr ?? ''}` : String(err);
+  return /ENOSPC|No space left on device|unable to write data/i.test(msg);
+}
+
+function getTmpFreeBytes(): number | null {
+  try {
+    const statfs = (fs as unknown as { statfsSync?: (p: string) => { bavail: number; bsize: number } }).statfsSync;
+    if (typeof statfs !== 'function') return null;
+    const info = statfs(os.tmpdir());
+    if (typeof info.bavail === 'number' && typeof info.bsize === 'number') {
+      return info.bavail * info.bsize;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getDirectorySizeBytes(dirPath: string): number {
+  let total = 0;
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = path.join(dirPath, entry.name);
+      try {
+        if (entry.isDirectory()) {
+          total += getDirectorySizeBytes(full);
+        } else if (entry.isFile()) {
+          total += fs.statSync(full).size;
+        }
+      } catch {
+        // ignore entry stat failure
+      }
+    }
+  } catch {
+    // ignore dir read failure
+  }
+  return total;
+}
+
+function cleanupOrphanTmpFiles(aggressive = false): void {
+  try {
+    const tmpBase = path.resolve(os.tmpdir());
+    const now = Date.now();
+    const entries = fs.readdirSync(tmpBase, { withFileTypes: true });
+    for (const entry of entries) {
+      const name = entry.name;
+      const isAdrJobDir = entry.isDirectory() && name.startsWith('adrtube-') && name !== 'adrtube-dl-cache';
+      const isAdrCookieFile = entry.isFile() && name.startsWith('adrtube-cookies-') && name.endsWith('.txt');
+      const isPartialBinary =
+        entry.isFile() &&
+        ((name.startsWith(`${YTDLP_FILENAME}.`) && name.length > YTDLP_FILENAME.length + 1) ||
+          (name.startsWith('ffmpeg.') && name.length > 7) ||
+          (name.startsWith('ffmpeg.exe.') && name.length > 11));
+
+      if (!isAdrJobDir && !isAdrCookieFile && !isPartialBinary) continue;
+
+      const fullPath = path.resolve(tmpBase, name);
+      if (!fullPath.startsWith(tmpBase + path.sep)) continue;
+      if (isAdrJobDir && activeJobDirs.has(fullPath)) continue;
+
+      try {
+        const st = fs.statSync(fullPath);
+        if (aggressive || now - st.mtimeMs > ORPHAN_TMP_AGE_MS) {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  } catch {
+    // ignore tmp cleanup failure
+  }
+}
+
+function clearDownloadCache(preserveCacheKey?: string): void {
+  try {
+    if (!fs.existsSync(DOWNLOAD_CACHE_DIR)) return;
+    const entries = fs.readdirSync(DOWNLOAD_CACHE_DIR, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (preserveCacheKey && entry.name === preserveCacheKey) continue;
+      if (pendingExtractions.has(entry.name)) continue;
+      const fullDir = path.join(DOWNLOAD_CACHE_DIR, entry.name);
+      try {
+        fs.rmSync(fullDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
 
 function detectFfmpegPath(): string | undefined {
   if (fs.existsSync('/usr/bin/ffmpeg')) return '/usr/bin/ffmpeg';
@@ -68,6 +173,12 @@ async function ensureFfmpegBinary(): Promise<string | undefined> {
 
   if (!ffmpegInstallPromise) {
     ffmpegInstallPromise = (async () => {
+      cleanupOrphanTmpFiles(true);
+      const freeBytes = getTmpFreeBytes();
+      if (freeBytes !== null && freeBytes < 140 * 1024 * 1024) {
+        clearDownloadCache();
+      }
+
       const url =
         'https://github.com/eugeneware/ffmpeg-static/releases/latest/download/ffmpeg-linux-x64.gz';
       const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(25000) });
@@ -84,9 +195,13 @@ async function ensureFfmpegBinary(): Promise<string | undefined> {
         fs.chmodSync(tmpDownload, 0o755);
         fs.renameSync(tmpDownload, FFMPEG_TMP_PATH);
         return FFMPEG_TMP_PATH;
-      } catch {
+      } catch (err) {
         if (fs.existsSync(tmpDownload)) {
           fs.rmSync(tmpDownload, { force: true });
+        }
+        if (isNoSpaceError(err)) {
+          clearDownloadCache();
+          cleanupOrphanTmpFiles(true);
         }
         return undefined;
       }
@@ -171,12 +286,23 @@ async function ensureYtDlpBinary(): Promise<string> {
       }
       const buffer = Buffer.from(await response.arrayBuffer());
       const tmpDownload = `${YTDLP_TMP_PATH}.${crypto.randomUUID()}`;
-      fs.writeFileSync(tmpDownload, buffer, { mode: 0o755 });
-      fs.renameSync(tmpDownload, YTDLP_TMP_PATH);
-      if (!isWindows) {
-        fs.chmodSync(YTDLP_TMP_PATH, 0o755);
+      try {
+        fs.writeFileSync(tmpDownload, buffer, { mode: 0o755 });
+        fs.renameSync(tmpDownload, YTDLP_TMP_PATH);
+        if (!isWindows) {
+          fs.chmodSync(YTDLP_TMP_PATH, 0o755);
+        }
+        return YTDLP_TMP_PATH;
+      } catch (err) {
+        if (fs.existsSync(tmpDownload)) {
+          fs.rmSync(tmpDownload, { force: true });
+        }
+        if (isNoSpaceError(err)) {
+          clearDownloadCache();
+          cleanupOrphanTmpFiles(true);
+        }
+        throw err;
       }
-      return YTDLP_TMP_PATH;
     })().finally(() => {
       ytDlpInstallPromise = null;
     });
@@ -221,34 +347,128 @@ function validateAndClassifyUrl(rawUrl: unknown): { url: string; platform: Platf
   return { url: parsed.toString(), platform };
 }
 
+function normalizeCookiesContent(raw: string): { content: string; validRowCount: number } {
+  let text = raw.trim();
+  if (
+    text.length >= 2 &&
+    ((text.startsWith('"') && text.endsWith('"')) ||
+      (text.startsWith("'") && text.endsWith("'")))
+  ) {
+    text = text.slice(1, -1).trim();
+  }
+
+  if (!text.includes('\n') && text.includes('\\n')) {
+    text = text.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n');
+  }
+  if (text.includes('\\t')) {
+    text = text.replace(/\\t/g, '\t');
+  }
+  text = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+  const outLines: string[] = [];
+  let hasHeader = false;
+  let validRowCount = 0;
+
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    if (line.startsWith('#')) {
+      if (/^#\s*Netscape HTTP Cookie File/i.test(line)) {
+        hasHeader = true;
+        outLines.push('# Netscape HTTP Cookie File');
+        continue;
+      }
+      if (line.startsWith('#HttpOnly_')) {
+        const stripped = line.slice('#HttpOnly_'.length);
+        if ((stripped.match(/\t/g) || []).length >= 6) {
+          outLines.push(line);
+          validRowCount++;
+          continue;
+        }
+        const parts = stripped.split(/\s+/);
+        if (
+          parts.length >= 7 &&
+          /^(TRUE|FALSE)$/i.test(parts[1]) &&
+          /^(TRUE|FALSE)$/i.test(parts[3]) &&
+          /^\d+$/.test(parts[4])
+        ) {
+          outLines.push(`#HttpOnly_${parts.slice(0, 6).join('\t')}\t${parts.slice(6).join(' ')}`);
+          validRowCount++;
+          continue;
+        }
+      }
+      outLines.push(line);
+      continue;
+    }
+
+    if ((line.match(/\t/g) || []).length >= 6) {
+      outLines.push(line);
+      validRowCount++;
+      continue;
+    }
+
+    // Repair cookie rows where a web form collapsed tab separators into spaces
+    const parts = line.split(/\s+/);
+    if (
+      parts.length >= 7 &&
+      /^(TRUE|FALSE)$/i.test(parts[1]) &&
+      /^(TRUE|FALSE)$/i.test(parts[3]) &&
+      /^\d+$/.test(parts[4])
+    ) {
+      outLines.push(`${parts.slice(0, 6).join('\t')}\t${parts.slice(6).join(' ')}`);
+      validRowCount++;
+    }
+  }
+
+  if (!hasHeader) {
+    outLines.unshift('# Netscape HTTP Cookie File');
+  }
+
+  return {
+    content: `${outLines.join('\n')}\n`,
+    validRowCount,
+  };
+}
+
 function getExtractorEnvArgs(): {
   args: string[];
   hasCookies: boolean;
+  cookieFormatInvalid: boolean;
   cleanup: () => void;
 } {
   const args: string[] = [];
   let hasCookies = false;
+  let cookieFormatInvalid = false;
   let tmpCookiesPath: string | null = null;
 
   const cookiesPath = process.env.YT_DLP_COOKIES_PATH?.trim();
   const rawCookies = process.env.YT_DLP_COOKIES?.trim();
 
-  if (cookiesPath && fs.existsSync(cookiesPath)) {
-    tmpCookiesPath = path.resolve(os.tmpdir(), `adrtube-cookies-${crypto.randomUUID()}.txt`);
-    fs.copyFileSync(cookiesPath, tmpCookiesPath);
-    fs.chmodSync(tmpCookiesPath, 0o600);
-    args.push('--cookies', tmpCookiesPath);
-    hasCookies = true;
-  } else if (rawCookies) {
-    const normalizedCookies = (
-      !rawCookies.includes('\n') && rawCookies.includes('\\n')
-        ? rawCookies.replace(/\\n/g, '\n')
-        : rawCookies
-    ).replace(/\r\n/g, '\n');
-    tmpCookiesPath = path.resolve(os.tmpdir(), `adrtube-cookies-${crypto.randomUUID()}.txt`);
-    fs.writeFileSync(tmpCookiesPath, `${normalizedCookies}\n`, { mode: 0o600 });
-    args.push('--cookies', tmpCookiesPath);
-    hasCookies = true;
+  try {
+    if (cookiesPath && fs.existsSync(cookiesPath)) {
+      const normalized = normalizeCookiesContent(fs.readFileSync(cookiesPath, 'utf8'));
+      if (normalized.validRowCount > 0) {
+        tmpCookiesPath = path.resolve(os.tmpdir(), `adrtube-cookies-${crypto.randomUUID()}.txt`);
+        fs.writeFileSync(tmpCookiesPath, normalized.content, { mode: 0o600 });
+        args.push('--cookies', tmpCookiesPath);
+        hasCookies = true;
+      } else {
+        cookieFormatInvalid = true;
+      }
+    } else if (rawCookies) {
+      const normalized = normalizeCookiesContent(rawCookies);
+      if (normalized.validRowCount > 0) {
+        tmpCookiesPath = path.resolve(os.tmpdir(), `adrtube-cookies-${crypto.randomUUID()}.txt`);
+        fs.writeFileSync(tmpCookiesPath, normalized.content, { mode: 0o600 });
+        args.push('--cookies', tmpCookiesPath);
+        hasCookies = true;
+      } else {
+        cookieFormatInvalid = true;
+      }
+    }
+  } catch {
+    cookieFormatInvalid = true;
   }
 
   const proxyUrl = process.env.YT_DLP_PROXY?.trim();
@@ -266,7 +486,7 @@ function getExtractorEnvArgs(): {
     }
   };
 
-  return { args, hasCookies, cleanup };
+  return { args, hasCookies, cookieFormatInvalid, cleanup };
 }
 
 function isAllowedMediaCdnHost(hostname: string): boolean {
@@ -923,9 +1143,40 @@ async function fetchInstagramEmbedFallback(url: string): Promise<AnalyzedVideo |
   return null;
 }
 
+function describeYouTubeError(
+  errMsg: string,
+  hasCookies: boolean,
+  cookieFormatInvalid: boolean
+): string {
+  if (/ENOSPC|No space left on device|unable to write data/i.test(errMsg)) {
+    return 'O servidor ficou sem espaço temporário para processar este vídeo. Tente novamente em instantes ou escolha áudio / uma qualidade menor (480p ou 720p).';
+  }
+  if (cookieFormatInvalid) {
+    return 'A variável YT_DLP_COOKIES está preenchida, mas o conteúdo não foi reconhecido no formato Netscape (cookies.txt). Cole novamente o arquivo completo exportado pelo navegador.';
+  }
+  if (/Video unavailable|Private video|This video has been removed|not available in your country/i.test(errMsg)) {
+    return 'Este vídeo está indisponível, privado ou restrito para reprodução externa no YouTube.';
+  }
+  if (/Sign in to confirm|not a bot|LOGIN_REQUIRED/i.test(errMsg)) {
+    return hasCookies
+      ? 'O YouTube pediu verificação adicional para o IP deste servidor em nuvem mesmo com cookies ativos. Tente exportar novos cookies em uma janela anônima ou configurar YT_DLP_PROXY.'
+      : 'Este servidor em nuvem ainda não possui cookies autenticados configurados para o YouTube. Configure YT_DLP_COOKIES (na Vercel ou .env) para liberar os downloads.';
+  }
+  if (/Unable to download API page:\s*HTTP Error 403/i.test(errMsg)) {
+    return 'O YouTube bloqueou temporariamente a requisição deste servidor (erro 403). Tente novamente em instantes ou use um proxy em YT_DLP_PROXY.';
+  }
+  if (/Requested format is not available/i.test(errMsg)) {
+    return 'O YouTube não liberou formatos de vídeo/áudio compatíveis para este servidor no momento.';
+  }
+  return hasCookies
+    ? 'Não foi possível extrair os formatos deste vídeo do YouTube agora. Tente novamente em alguns segundos.'
+    : 'Este servidor em nuvem ainda não possui cookies autenticados configurados para o YouTube. Configure YT_DLP_COOKIES (na Vercel ou .env) para liberar os downloads.';
+}
+
 async function fetchYouTubeOEmbedFallback(
   url: string,
-  hasCookies: boolean
+  hasCookies: boolean,
+  customBlockReason?: string
 ): Promise<AnalyzedVideo | null> {
   try {
     const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url)}&format=json`;
@@ -942,9 +1193,11 @@ async function fetchYouTubeOEmbedFallback(
       thumbnail_url?: string;
     };
 
-    const blockReason = hasCookies
-      ? 'O YouTube solicitou uma nova verificação para os cookies atuais em YT_DLP_COOKIES. Exporte um cookies.txt atualizado de uma janela anônima logada no YouTube e atualize a variável YT_DLP_COOKIES nas configurações do servidor.'
-      : 'Este servidor em nuvem ainda não possui cookies autenticados configurados para o YouTube. Cole o conteúdo do seu cookies.txt na variável de ambiente YT_DLP_COOKIES (na Vercel ou .env) para liberar os downloads de vídeo e áudio do YouTube.';
+    const blockReason =
+      customBlockReason ||
+      (hasCookies
+        ? 'O YouTube pediu verificação adicional para o IP deste servidor em nuvem mesmo com cookies ativos. Tente exportar novos cookies em uma janela anônima ou configurar YT_DLP_PROXY.'
+        : 'Este servidor em nuvem ainda não possui cookies autenticados configurados para o YouTube. Cole o conteúdo do seu cookies.txt na variável de ambiente YT_DLP_COOKIES (na Vercel ou .env) para liberar os downloads de vídeo e áudio do YouTube.');
 
     return {
       id: crypto.randomUUID(),
@@ -1022,13 +1275,19 @@ export function createApiApp(): Express {
       const binary = await ensureYtDlpBinary();
       const ffmpegAvailable = canProvideFfmpeg();
 
+      let lastCookieFormatInvalid = false;
+      let lastHasCookies = false;
+
       const runAnalyze = async (extraArgs: string[] = []) => {
         const envCtx = getExtractorEnvArgs();
+        lastCookieFormatInvalid = envCtx.cookieFormatInvalid;
+        lastHasCookies = envCtx.hasCookies;
         try {
           const baseArgs = [
             '--dump-json',
             '--no-playlist',
             '--no-warnings',
+            '--no-cache-dir',
             '--no-check-certificates',
             '--js-runtimes',
             `node:${process.execPath}`,
@@ -1057,10 +1316,16 @@ export function createApiApp(): Express {
         try {
           analyzed = await runAnalyze();
         } catch (firstErr: unknown) {
+          if (isNoSpaceError(firstErr)) {
+            clearDownloadCache();
+            cleanupOrphanTmpFiles(true);
+          }
           if (platform === 'youtube') {
             analyzed = await runAnalyze([
               '--extractor-args',
-              hasCookies ? 'youtube:player_client=web,mweb,tv' : 'youtube:player_client=ios,android_vr,mweb',
+              lastHasCookies
+                ? 'youtube:player_client=web,mweb,tv'
+                : 'youtube:player_client=ios,android_vr,mweb',
             ]);
           } else {
             throw firstErr;
@@ -1099,17 +1364,23 @@ export function createApiApp(): Express {
             ? `${execErr.message} ${(execErr as { stderr?: string }).stderr || ''}`
             : String(execErr);
 
+        if (isNoSpaceError(execErr)) {
+          clearDownloadCache();
+          cleanupOrphanTmpFiles(true);
+        }
+
         if (platform === 'youtube') {
-          const ytFallback = await fetchYouTubeOEmbedFallback(url, hasCookies);
+          const reason = describeYouTubeError(errMsg, lastHasCookies || hasCookies, lastCookieFormatInvalid);
+          const ytFallback = await fetchYouTubeOEmbedFallback(
+            url,
+            lastHasCookies || hasCookies,
+            reason
+          );
           if (ytFallback) {
             res.json(ytFallback);
             return;
           }
-          res.status(422).json({
-            error: hasCookies
-              ? 'O YouTube solicitou renovação dos cookies em YT_DLP_COOKIES. Atualize os cookies nas variáveis de ambiente e tente novamente.'
-              : 'Configure a variável de ambiente YT_DLP_COOKIES no servidor para baixar vídeos do YouTube.',
-          });
+          res.status(422).json({ error: reason });
           return;
         }
 
@@ -1459,32 +1730,50 @@ export function createApiApp(): Express {
     }
   });
 
-  const pruneDownloadCache = () => {
+  const pruneDownloadCache = (preserveCacheKey?: string) => {
     try {
       if (!fs.existsSync(DOWNLOAD_CACHE_DIR)) return;
       const now = Date.now();
       const entries = fs.readdirSync(DOWNLOAD_CACHE_DIR, { withFileTypes: true });
-      const aged: Array<{ dir: string; mtimeMs: number }> = [];
+      const aged: Array<{ key: string; dir: string; mtimeMs: number; size: number }> = [];
 
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
         const fullDir = path.join(DOWNLOAD_CACHE_DIR, entry.name);
+        if (pendingExtractions.has(entry.name)) continue;
         try {
           const st = fs.statSync(fullDir);
-          if (now - st.mtimeMs > DOWNLOAD_CACHE_TTL_MS) {
+          if (entry.name !== preserveCacheKey && now - st.mtimeMs > DOWNLOAD_CACHE_TTL_MS) {
             fs.rmSync(fullDir, { recursive: true, force: true });
           } else {
-            aged.push({ dir: fullDir, mtimeMs: st.mtimeMs });
+            aged.push({
+              key: entry.name,
+              dir: fullDir,
+              mtimeMs: st.mtimeMs,
+              size: getDirectorySizeBytes(fullDir),
+            });
           }
         } catch {
           // ignore
         }
       }
 
-      if (aged.length > 4) {
-        aged.sort((a, b) => a.mtimeMs - b.mtimeMs);
-        for (const old of aged.slice(0, aged.length - 4)) {
-          fs.rmSync(old.dir, { recursive: true, force: true });
+      // Evict oldest entries until both count and total byte budgets are respected
+      aged.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      let totalBytes = aged.reduce((sum, item) => sum + item.size, 0);
+      let count = aged.length;
+
+      for (const item of aged) {
+        if (count <= DOWNLOAD_CACHE_MAX_FILES && totalBytes <= DOWNLOAD_CACHE_MAX_TOTAL_BYTES) {
+          break;
+        }
+        if (item.key === preserveCacheKey) continue;
+        try {
+          fs.rmSync(item.dir, { recursive: true, force: true });
+          totalBytes -= item.size;
+          count -= 1;
+        } catch {
+          // ignore
         }
       }
     } catch {
@@ -1562,8 +1851,9 @@ export function createApiApp(): Express {
         .digest('hex')
         .slice(0, 24);
 
+      cleanupOrphanTmpFiles(false);
       fs.mkdirSync(DOWNLOAD_CACHE_DIR, { recursive: true });
-      pruneDownloadCache();
+      pruneDownloadCache(cacheKey);
 
       const cacheDir = path.resolve(DOWNLOAD_CACHE_DIR, cacheKey);
       if (!cacheDir.startsWith(DOWNLOAD_CACHE_DIR + path.sep)) {
@@ -1574,11 +1864,19 @@ export function createApiApp(): Express {
       let prepared = readCachedMedia(cacheDir);
 
       if (!prepared) {
+        // Free maximum /tmp space on Vercel before starting a fresh extraction
+        const freeBytesBefore = getTmpFreeBytes();
+        if (IS_VERCEL || (freeBytesBefore !== null && freeBytesBefore < MIN_FREE_TMP_BYTES_FOR_DOWNLOAD)) {
+          cleanupOrphanTmpFiles(true);
+          clearDownloadCache(cacheKey);
+        }
+
         let inflight = pendingExtractions.get(cacheKey);
         if (!inflight) {
           inflight = (async (): Promise<CachedMediaResult> => {
             let jobWorkDir: string | null = null;
             let jobCleanupCookies: (() => void) | null = null;
+            let keepJobDirForStream = false;
 
             try {
               const needsFfmpeg =
@@ -1597,197 +1895,235 @@ export function createApiApp(): Express {
               }
               fs.mkdirSync(jobDir, { recursive: true });
               jobWorkDir = jobDir;
+              activeJobDirs.add(jobDir);
 
               const outputTemplate = path.join(jobDir, 'media.%(ext)s');
               const envCtx = getExtractorEnvArgs();
               jobCleanupCookies = envCtx.cleanup;
-              const { args: envArgs, hasCookies } = envCtx;
-            const args: string[] = [
-              '--no-playlist',
-              '--no-warnings',
-              '--no-check-certificates',
-              '--js-runtimes',
-              `node:${process.execPath}`,
-              ...envArgs,
-            ];
+              const { args: envArgs, hasCookies, cookieFormatInvalid } = envCtx;
+              const args: string[] = [
+                '--no-playlist',
+                '--no-warnings',
+                '--no-cache-dir',
+                '--no-check-certificates',
+                '--js-runtimes',
+                `node:${process.execPath}`,
+                ...envArgs,
+              ];
 
-            if (ffmpegPath) {
-              args.push('--ffmpeg-location', ffmpegPath);
-            }
+              if (ffmpegPath) {
+                args.push('--ffmpeg-location', ffmpegPath);
+              }
 
-            if (mode === 'audio') {
-              if (rawExt === 'm4a' || !ffmpegPath) {
-                args.push('-f', safeSelector);
-                if (ffmpegPath) {
-                  args.push('--write-thumbnail', '--convert-thumbnails', 'jpg', '--add-metadata');
+              if (mode === 'audio') {
+                if (rawExt === 'm4a' || !ffmpegPath) {
+                  args.push('-f', safeSelector);
+                  if (ffmpegPath) {
+                    args.push('--write-thumbnail', '--convert-thumbnails', 'jpg', '--add-metadata');
+                  }
+                } else {
+                  const qualityArg = rawBitrate === '320' ? '0' : rawBitrate === '192' ? '2' : '5';
+                  args.push(
+                    '-f',
+                    safeSelector,
+                    '-x',
+                    '--audio-format',
+                    'mp3',
+                    '--audio-quality',
+                    qualityArg,
+                    '--embed-thumbnail',
+                    '--add-metadata'
+                  );
                 }
+              } else if (ffmpegPath) {
+                args.push('-f', safeSelector, '--merge-output-format', 'mp4', '-S', 'ext:mp4:m4a');
               } else {
-                const qualityArg = rawBitrate === '320' ? '0' : rawBitrate === '192' ? '2' : '5';
-                args.push(
-                  '-f',
-                  safeSelector,
-                  '-x',
-                  '--audio-format',
-                  'mp3',
-                  '--audio-quality',
-                  qualityArg,
-                  '--embed-thumbnail',
-                  '--add-metadata'
-                );
+                args.push('-f', safeSelector, '-S', 'ext:mp4:m4a');
               }
-            } else if (ffmpegPath) {
-              args.push('-f', safeSelector, '--merge-output-format', 'mp4', '-S', 'ext:mp4:m4a');
-            } else {
-              args.push('-f', safeSelector, '-S', 'ext:mp4:m4a');
-            }
 
-            args.push('-o', outputTemplate, '--', url);
+              args.push('-o', outputTemplate, '--', url);
 
-            const child = spawn(binary, args, { shell: false });
-            let stderrLog = '';
-            child.stderr.on('data', (chunk: Buffer) => {
-              if (stderrLog.length < 4000) {
-                stderrLog += chunk.toString();
-              }
-            });
-
-            try {
-              await new Promise<void>((resolve, reject) => {
-                child.on('error', reject);
-                child.on('close', (code) => {
-                  if (code === 0) {
-                    resolve();
-                  } else {
-                    reject(new Error(stderrLog || `yt-dlp encerrou com código ${code}`));
-                  }
-                });
+              const child = spawn(binary, args, { shell: false });
+              let stderrLog = '';
+              child.stderr.on('data', (chunk: Buffer) => {
+                if (stderrLog.length < 4000) {
+                  stderrLog += chunk.toString();
+                }
               });
-            } catch (ytDlpErr) {
-              if (platform === 'youtube') {
-                if (/Sign in to confirm|not a bot|LOGIN_REQUIRED|cookies/i.test(stderrLog)) {
+
+              try {
+                await new Promise<void>((resolve, reject) => {
+                  child.on('error', reject);
+                  child.on('close', (code) => {
+                    if (code === 0) {
+                      resolve();
+                    } else {
+                      reject(new Error(stderrLog || `yt-dlp encerrou com código ${code}`));
+                    }
+                  });
+                });
+              } catch (ytDlpErr) {
+                if (isNoSpaceError(stderrLog) || isNoSpaceError(ytDlpErr)) {
+                  clearDownloadCache();
+                  cleanupOrphanTmpFiles(true);
                   throw new Error(
-                    hasCookies
-                      ? 'Os cookies configurados em YT_DLP_COOKIES expiraram ou exigem renovação para baixar do YouTube.'
-                      : 'Configure a variável YT_DLP_COOKIES no servidor para autorizar o download no YouTube.'
+                    'O servidor ficou sem espaço temporário para concluir este download (limite da hospedagem). Tente uma qualidade menor (como 480p ou 720p) ou baixe em áudio.'
                   );
                 }
-                throw ytDlpErr;
-              }
 
-              // Fallback stream proxy for TikTok/Instagram when yt-dlp fails
-              let fallbackStreamUrl: string | null = null;
-              if (platform === 'tiktok') {
-                const tikwm = await fetchTikTokViaTikwm(url);
-                const match =
-                  mode === 'audio' ? tikwm?.audioFormats[0] : tikwm?.videoFormats[0];
-                fallbackStreamUrl = match?.directUrl ?? null;
-              } else if (platform === 'instagram') {
-                const ig = await fetchInstagramEmbedFallback(url);
-                fallbackStreamUrl = ig?.videoFormats[0]?.directUrl ?? null;
-              }
-
-              if (!fallbackStreamUrl) {
-                throw ytDlpErr;
-              }
-
-              const safeUrl = isSafeDirectCdnUrl(fallbackStreamUrl);
-              if (!safeUrl) {
-                throw ytDlpErr;
-              }
-
-              const upstream = await fetch(safeUrl, { signal: AbortSignal.timeout(25000) });
-              if (!upstream.ok || !upstream.body) {
-                throw ytDlpErr;
-              }
-
-              const ext = mode === 'audio' ? 'mp3' : 'mp4';
-              const fallbackPath = path.join(jobDir, `media.${ext}`);
-              const bodyStream = Readable.fromWeb(
-                upstream.body as unknown as import('node:stream/web').ReadableStream
-              );
-              await pipeline(bodyStream, fs.createWriteStream(fallbackPath));
-            }
-
-            const imageExts = new Set(['.jpg', '.jpeg', '.png', '.webp']);
-            const allFiles = fs
-              .readdirSync(jobDir)
-              .filter((f) => !f.endsWith('.part') && !f.endsWith('.ytdl'));
-            const mediaFiles = allFiles.filter(
-              (f) => !imageExts.has(path.extname(f).toLowerCase())
-            );
-            const coverFile = allFiles.find((f) =>
-              imageExts.has(path.extname(f).toLowerCase())
-            );
-
-            if (mediaFiles.length === 0) {
-              throw new Error('Nenhum arquivo de mídia foi gerado após a extração.');
-            }
-
-            let targetFile = path.resolve(jobDir, mediaFiles[0]);
-            if (!targetFile.startsWith(jobDir + path.sep)) {
-              throw new Error('Caminho de arquivo inválido.');
-            }
-
-            // Embed cover art manually for M4A (or non-MP3 audio) using FFmpeg when thumbnail was downloaded
-            if (mode === 'audio' && ffmpegPath && coverFile) {
-              const extLower = path.extname(targetFile).toLowerCase();
-              const coverPath = path.resolve(jobDir, coverFile);
-              if (extLower === '.m4a' || extLower === '.mp4') {
-                const muxedPath = path.resolve(jobDir, `covered${extLower}`);
-                try {
-                  await execFileAsync(
-                    ffmpegPath,
-                    [
-                      '-y',
-                      '-i',
-                      targetFile,
-                      '-i',
-                      coverPath,
-                      '-map',
-                      '0:a',
-                      '-map',
-                      '1:v',
-                      '-c:a',
-                      'copy',
-                      '-c:v',
-                      'mjpeg',
-                      '-disposition:v:0',
-                      'attached_pic',
-                      muxedPath,
-                    ],
-                    { timeout: 15000 }
-                  );
-                  if (fs.existsSync(muxedPath) && fs.statSync(muxedPath).size > 0) {
-                    fs.rmSync(targetFile, { force: true });
-                    targetFile = muxedPath;
+                if (platform === 'youtube') {
+                  if (
+                    cookieFormatInvalid ||
+                    /Sign in to confirm|not a bot|LOGIN_REQUIRED|Unable to download API page:\s*HTTP Error 403/i.test(
+                      stderrLog
+                    )
+                  ) {
+                    throw new Error(
+                      describeYouTubeError(stderrLog, hasCookies, cookieFormatInvalid)
+                    );
                   }
-                } catch {
-                  // Keep audio file cleanly even if cover attachment fails
+                  throw ytDlpErr;
+                }
+
+                // Fallback stream proxy for TikTok/Instagram when yt-dlp fails
+                let fallbackStreamUrl: string | null = null;
+                if (platform === 'tiktok') {
+                  const tikwm = await fetchTikTokViaTikwm(url);
+                  const match =
+                    mode === 'audio' ? tikwm?.audioFormats[0] : tikwm?.videoFormats[0];
+                  fallbackStreamUrl = match?.directUrl ?? null;
+                } else if (platform === 'instagram') {
+                  const ig = await fetchInstagramEmbedFallback(url);
+                  fallbackStreamUrl = ig?.videoFormats[0]?.directUrl ?? null;
+                }
+
+                if (!fallbackStreamUrl) {
+                  throw ytDlpErr;
+                }
+
+                const safeUrl = isSafeDirectCdnUrl(fallbackStreamUrl);
+                if (!safeUrl) {
+                  throw ytDlpErr;
+                }
+
+                const upstream = await fetch(safeUrl, { signal: AbortSignal.timeout(25000) });
+                if (!upstream.ok || !upstream.body) {
+                  throw ytDlpErr;
+                }
+
+                const ext = mode === 'audio' ? 'mp3' : 'mp4';
+                const fallbackPath = path.join(jobDir, `media.${ext}`);
+                const bodyStream = Readable.fromWeb(
+                  upstream.body as unknown as import('node:stream/web').ReadableStream
+                );
+                await pipeline(bodyStream, fs.createWriteStream(fallbackPath));
+              }
+
+              const imageExts = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+              const allFiles = fs
+                .readdirSync(jobDir)
+                .filter((f) => !f.endsWith('.part') && !f.endsWith('.ytdl'));
+              const mediaFiles = allFiles.filter(
+                (f) => !imageExts.has(path.extname(f).toLowerCase())
+              );
+              const coverFile = allFiles.find((f) =>
+                imageExts.has(path.extname(f).toLowerCase())
+              );
+
+              if (mediaFiles.length === 0) {
+                throw new Error('Nenhum arquivo de mídia foi gerado após a extração.');
+              }
+
+              let targetFile = path.resolve(jobDir, mediaFiles[0]);
+              if (!targetFile.startsWith(jobDir + path.sep)) {
+                throw new Error('Caminho de arquivo inválido.');
+              }
+
+              // Embed cover art manually for M4A (or non-MP3 audio) using FFmpeg when thumbnail was downloaded
+              if (mode === 'audio' && ffmpegPath && coverFile) {
+                const extLower = path.extname(targetFile).toLowerCase();
+                const coverPath = path.resolve(jobDir, coverFile);
+                if (extLower === '.m4a' || extLower === '.mp4') {
+                  const muxedPath = path.resolve(jobDir, `covered${extLower}`);
+                  try {
+                    await execFileAsync(
+                      ffmpegPath,
+                      [
+                        '-y',
+                        '-i',
+                        targetFile,
+                        '-i',
+                        coverPath,
+                        '-map',
+                        '0:a',
+                        '-map',
+                        '1:v',
+                        '-c:a',
+                        'copy',
+                        '-c:v',
+                        'mjpeg',
+                        '-disposition:v:0',
+                        'attached_pic',
+                        muxedPath,
+                      ],
+                      { timeout: 15000 }
+                    );
+                    if (fs.existsSync(muxedPath) && fs.statSync(muxedPath).size > 0) {
+                      fs.rmSync(targetFile, { force: true });
+                      targetFile = muxedPath;
+                    }
+                  } catch {
+                    // Keep audio file cleanly even if cover attachment fails
+                  } finally {
+                    fs.rmSync(coverPath, { force: true });
+                  }
+                } else {
+                  fs.rmSync(coverPath, { force: true });
                 }
               }
-            }
 
-            const stat = fs.statSync(targetFile);
-            const actualExt = path.extname(targetFile).replace('.', '') || rawExt;
-            const cachedFilename = `media.${actualExt}`;
+              const stat = fs.statSync(targetFile);
+              const actualExt = path.extname(targetFile).replace('.', '') || rawExt;
+              const etag = `${cacheKey}-${stat.size}-${Math.floor(stat.mtimeMs)}`;
 
-            if (fs.existsSync(cacheDir)) {
-              fs.rmSync(cacheDir, { recursive: true, force: true });
-            }
-            fs.mkdirSync(cacheDir, { recursive: true });
-            const cachedFilePath = path.join(cacheDir, cachedFilename);
-            fs.renameSync(targetFile, cachedFilePath);
+              // Stream large files directly and delete right after response to avoid filling Vercel /tmp
+              const freeAfter = getTmpFreeBytes();
+              const shouldCache =
+                stat.size <= DOWNLOAD_CACHE_MAX_SINGLE_FILE_BYTES &&
+                (freeAfter === null || freeAfter > 40 * 1024 * 1024);
 
-            const etag = `${cacheKey}-${stat.size}-${Math.floor(stat.mtimeMs)}`;
-            fs.writeFileSync(
-              path.join(cacheDir, 'meta.json'),
-              JSON.stringify({
-                filename: cachedFilename,
-                actualExt,
-                size: stat.size,
-                etag,
-              })
-            );
+              if (!shouldCache) {
+                keepJobDirForStream = true;
+                return {
+                  cacheDir,
+                  filePath: targetFile,
+                  actualExt,
+                  size: stat.size,
+                  etag,
+                  ephemeral: true,
+                  cleanupDir: jobDir,
+                };
+              }
+
+              const cachedFilename = `media.${actualExt}`;
+              if (fs.existsSync(cacheDir)) {
+                fs.rmSync(cacheDir, { recursive: true, force: true });
+              }
+              fs.mkdirSync(cacheDir, { recursive: true });
+              const cachedFilePath = path.join(cacheDir, cachedFilename);
+              fs.renameSync(targetFile, cachedFilePath);
+
+              fs.writeFileSync(
+                path.join(cacheDir, 'meta.json'),
+                JSON.stringify({
+                  filename: cachedFilename,
+                  actualExt,
+                  size: stat.size,
+                  etag,
+                })
+              );
+
+              pruneDownloadCache(cacheKey);
 
               return {
                 cacheDir,
@@ -1797,8 +2133,11 @@ export function createApiApp(): Express {
                 etag,
               };
             } finally {
-              if (jobWorkDir && fs.existsSync(jobWorkDir)) {
-                fs.rmSync(jobWorkDir, { recursive: true, force: true });
+              if (!keepJobDirForStream && jobWorkDir) {
+                activeJobDirs.delete(jobWorkDir);
+                if (fs.existsSync(jobWorkDir)) {
+                  fs.rmSync(jobWorkDir, { recursive: true, force: true });
+                }
               }
               jobCleanupCookies?.();
             }
@@ -1811,6 +2150,19 @@ export function createApiApp(): Express {
 
         prepared = await inflight;
       }
+
+      const cleanupEphemeral = () => {
+        if (prepared?.ephemeral && prepared.cleanupDir) {
+          activeJobDirs.delete(prepared.cleanupDir);
+          try {
+            if (fs.existsSync(prepared.cleanupDir)) {
+              fs.rmSync(prepared.cleanupDir, { recursive: true, force: true });
+            }
+          } catch {
+            // ignore
+          }
+        }
+      };
 
       const downloadName = sanitizeFilename(title, prepared.actualExt);
       const contentType =
@@ -1825,13 +2177,13 @@ export function createApiApp(): Express {
       const ifRange = typeof req.headers['if-range'] === 'string'
         ? req.headers['if-range'].replace(/"/g, '').trim()
         : null;
-      const canUseRange = !ifRange || ifRange === prepared.etag;
+      const canUseRange = !prepared.ephemeral && (!ifRange || ifRange === prepared.etag);
       const byteRange = canUseRange
         ? parseByteRange(req.headers.range, prepared.size)
         : null;
 
       res.setHeader('Content-Type', contentType);
-      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Accept-Ranges', prepared.ephemeral ? 'none' : 'bytes');
       res.setHeader('ETag', `"${prepared.etag}"`);
       res.setHeader('X-Media-Size', String(prepared.size));
       res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
@@ -1839,6 +2191,11 @@ export function createApiApp(): Express {
         'Access-Control-Expose-Headers',
         'Content-Length, Content-Range, Accept-Ranges, ETag, X-Media-Size'
       );
+
+      if (prepared.ephemeral) {
+        res.once('close', cleanupEphemeral);
+        res.once('finish', cleanupEphemeral);
+      }
 
       if (byteRange) {
         const chunkLen = byteRange.end - byteRange.start + 1;
@@ -1849,17 +2206,28 @@ export function createApiApp(): Express {
           start: byteRange.start,
           end: byteRange.end,
         });
+        stream.on('error', cleanupEphemeral);
         stream.pipe(res);
         return;
       }
 
       res.setHeader('Content-Length', String(prepared.size));
       const stream = fs.createReadStream(prepared.filePath);
+      stream.on('error', cleanupEphemeral);
       stream.pipe(res);
     } catch (err: unknown) {
+      if (isNoSpaceError(err)) {
+        clearDownloadCache();
+        cleanupOrphanTmpFiles(true);
+      }
       if (!res.headersSent) {
-        const message = err instanceof Error ? err.message : 'Erro ao processar o download.';
-        res.status(400).json({ error: message });
+        const noSpace = isNoSpaceError(err);
+        const message = noSpace
+          ? 'O servidor ficou sem espaço temporário para concluir este download (limite da hospedagem). Tente uma qualidade menor (como 480p ou 720p) ou baixe em áudio.'
+          : err instanceof Error
+            ? err.message
+            : 'Erro ao processar o download.';
+        res.status(noSpace ? 507 : 400).json({ error: message });
       }
     }
   });
