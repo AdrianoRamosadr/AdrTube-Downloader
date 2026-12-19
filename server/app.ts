@@ -9,7 +9,12 @@ import { promisify } from 'node:util';
 import { createGunzip } from 'node:zlib';
 import express from 'express';
 import type { Express, Request, Response } from 'express';
-import type { AnalyzedVideo, Platform, VideoFormatOption } from '../src/types.ts';
+import type {
+  AnalyzedVideo,
+  Platform,
+  VideoFormatOption,
+  YouTubeSearchResult,
+} from '../src/types.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -1158,6 +1163,259 @@ export function createApiApp(): Express {
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Erro ao analisar a URL.';
       res.status(400).json({ error: message });
+    }
+  });
+
+  app.get('/api/search', async (req: Request, res: Response) => {
+    try {
+      const rawQuery = req.query.q;
+      if (typeof rawQuery !== 'string') {
+        res.status(400).json({ error: 'Digite o nome de uma música ou vídeo para pesquisar.' });
+        return;
+      }
+
+      const query = rawQuery.replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+      if (query.length < 2 || query.length > 120) {
+        res.status(400).json({ error: 'A pesquisa deve ter entre 2 e 120 caracteres.' });
+        return;
+      }
+
+      const results: YouTubeSearchResult[] = [];
+      const seenIds = new Set<string>();
+      const validVideoId = /^[A-Za-z0-9_-]{11}$/;
+
+      const sanitizeThumbUrl = (rawThumb: unknown, videoId: string): string => {
+        if (typeof rawThumb === 'string' && rawThumb.length <= 2048) {
+          try {
+            const parsed = new URL(rawThumb);
+            if (parsed.protocol === 'https:' && isAllowedThumbnailHost(parsed.hostname)) {
+              return parsed.toString();
+            }
+          } catch {
+            // Fall through to canonical ytimg thumbnail
+          }
+        }
+        return `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+      };
+
+      const readRunsText = (node: unknown): string => {
+        if (!node || typeof node !== 'object') return '';
+        const rec = node as { simpleText?: unknown; runs?: Array<{ text?: unknown }> };
+        if (typeof rec.simpleText === 'string') return rec.simpleText;
+        if (Array.isArray(rec.runs)) {
+          return rec.runs
+            .map((r) => (typeof r?.text === 'string' ? r.text : ''))
+            .join('');
+        }
+        return '';
+      };
+
+      const appendVideoRenderers = (data: {
+        contents?: {
+          twoColumnSearchResultsRenderer?: {
+            primaryContents?: {
+              sectionListRenderer?: {
+                contents?: Array<{
+                  itemSectionRenderer?: {
+                    contents?: Array<{
+                      videoRenderer?: {
+                        videoId?: string;
+                        title?: unknown;
+                        lengthText?: unknown;
+                        ownerText?: unknown;
+                        shortBylineText?: unknown;
+                        shortViewCountText?: unknown;
+                        publishedTimeText?: unknown;
+                        thumbnail?: { thumbnails?: Array<{ url?: string }> };
+                        badges?: Array<{
+                          metadataBadgeRenderer?: { style?: string };
+                        }>;
+                      };
+                    }>;
+                  };
+                }>;
+              };
+            };
+          };
+        };
+      }) => {
+        const sections =
+          data.contents?.twoColumnSearchResultsRenderer?.primaryContents
+            ?.sectionListRenderer?.contents ?? [];
+
+        for (const section of sections) {
+          const items = section.itemSectionRenderer?.contents ?? [];
+          for (const item of items) {
+            if (results.length >= 12) break;
+            const vr = item.videoRenderer;
+            if (!vr || typeof vr.videoId !== 'string' || !validVideoId.test(vr.videoId)) {
+              continue;
+            }
+            if (seenIds.has(vr.videoId)) continue;
+
+            const isLive = Boolean(
+              vr.badges?.some(
+                (b) => b.metadataBadgeRenderer?.style === 'BADGE_STYLE_TYPE_LIVE_NOW'
+              )
+            );
+            const duration = readRunsText(vr.lengthText).trim();
+            if (isLive || !duration) continue;
+
+            const title = readRunsText(vr.title).trim();
+            if (!title) continue;
+
+            const channel =
+              readRunsText(vr.ownerText).trim() ||
+              readRunsText(vr.shortBylineText).trim() ||
+              'YouTube';
+            const views =
+              readRunsText(vr.shortViewCountText).replace(/\u00a0/g, ' ').trim() || null;
+            const published = readRunsText(vr.publishedTimeText).trim() || null;
+            const thumbs = vr.thumbnail?.thumbnails ?? [];
+            const bestThumb = thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url : null;
+
+            seenIds.add(vr.videoId);
+            results.push({
+              id: vr.videoId,
+              title,
+              channel,
+              duration,
+              views,
+              published,
+              thumbnailUrl: sanitizeThumbUrl(bestThumb, vr.videoId),
+              webpageUrl: `https://www.youtube.com/watch?v=${vr.videoId}`,
+            });
+          }
+          if (results.length >= 12) break;
+        }
+      };
+
+      // Primary: YouTube search results HTML (fast, works reliably without cookies on Node/Vercel)
+      try {
+        const resultsUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=EgIQAQ%253D%253D`;
+        const htmlRes = await fetch(resultsUrl, {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8',
+          },
+          signal: AbortSignal.timeout(10000),
+        });
+
+        if (htmlRes.ok) {
+          const html = await htmlRes.text();
+          const match = html.match(/(?:var\s+)?ytInitialData\s*=\s*(\{.+?\});\s*<\/script>/s);
+          if (match?.[1]) {
+            const parsed = JSON.parse(match[1]) as Parameters<typeof appendVideoRenderers>[0];
+            appendVideoRenderers(parsed);
+          }
+        }
+      } catch {
+        // Fall through to InnerTube API
+      }
+
+      // Secondary: YouTube InnerTube search endpoint
+      if (results.length === 0) {
+        try {
+          const ytRes = await fetch('https://www.youtube.com/youtubei/v1/search', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              'Accept-Language': 'pt-BR,pt;q=0.9,en-US;q=0.8',
+            },
+            body: JSON.stringify({
+              context: {
+                client: {
+                  clientName: 'WEB',
+                  clientVersion: '2.20250101.00.00',
+                  hl: 'pt',
+                  gl: 'BR',
+                },
+              },
+              query,
+              params: 'EgIQAQ%3D%3D',
+            }),
+            signal: AbortSignal.timeout(10000),
+          });
+
+          if (ytRes.ok) {
+            const data = (await ytRes.json()) as Parameters<typeof appendVideoRenderers>[0];
+            appendVideoRenderers(data);
+          }
+        } catch {
+          // Fall through to yt-dlp fallback
+        }
+      }
+
+      if (results.length === 0) {
+        const binary = await ensureYtDlpBinary();
+        const envCtx = getExtractorEnvArgs();
+        try {
+          const { stdout } = await execFileAsync(
+            binary,
+            [
+              '--flat-playlist',
+              '--dump-single-json',
+              '--no-warnings',
+              '--no-check-certificates',
+              ...envCtx.args,
+              '--',
+              `ytsearch12:${query}`,
+            ],
+            { timeout: 15000, maxBuffer: 8 * 1024 * 1024 }
+          );
+          const parsed = JSON.parse(stdout) as {
+            entries?: Array<{
+              id?: string;
+              title?: string;
+              uploader?: string;
+              channel?: string;
+              duration?: number;
+              view_count?: number;
+              live_status?: string;
+              thumbnails?: Array<{ url?: string }>;
+            }>;
+          };
+          for (const entry of parsed.entries ?? []) {
+            if (results.length >= 12) break;
+            if (!entry.id || !validVideoId.test(entry.id) || seenIds.has(entry.id)) continue;
+            if (entry.live_status === 'is_live' || !entry.duration) continue;
+            seenIds.add(entry.id);
+            const bestThumb =
+              entry.thumbnails && entry.thumbnails.length > 0
+                ? entry.thumbnails[entry.thumbnails.length - 1]?.url
+                : null;
+            const views =
+              typeof entry.view_count === 'number' && entry.view_count > 0
+                ? entry.view_count >= 1_000_000
+                  ? `${(entry.view_count / 1_000_000).toFixed(1).replace('.', ',')} mi visualizações`
+                  : entry.view_count >= 1_000
+                    ? `${Math.round(entry.view_count / 1_000)} mil visualizações`
+                    : `${entry.view_count} visualizações`
+                : null;
+            results.push({
+              id: entry.id,
+              title: entry.title?.trim() || 'Vídeo do YouTube',
+              channel: entry.channel || entry.uploader || 'YouTube',
+              duration: formatDuration(entry.duration),
+              views,
+              published: null,
+              thumbnailUrl: sanitizeThumbUrl(bestThumb, entry.id),
+              webpageUrl: `https://www.youtube.com/watch?v=${entry.id}`,
+            });
+          }
+        } finally {
+          envCtx.cleanup();
+        }
+      }
+
+      res.json({ query, results });
+    } catch {
+      res.status(502).json({
+        error: 'Não foi possível pesquisar no YouTube agora. Tente novamente em instantes.',
+      });
     }
   });
 

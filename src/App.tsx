@@ -13,13 +13,16 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { SearchResultsGrid } from './components/SearchResultsGrid';
 import { VideoInspector } from './components/VideoInspector';
 import type {
   AnalyzedVideo,
   DownloadHistoryItem,
+  FormatMode,
   Platform,
   PlatformFilter,
   VideoFormatOption,
+  YouTubeSearchResult,
 } from './types';
 
 const HISTORY_STORAGE_KEY = 'adrtube_download_history_v2';
@@ -50,12 +53,33 @@ function formatHistoryDate(ts: number): string {
   }
 }
 
+function looksLikeUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  return /^(?:www\.|m\.|vm\.|vt\.|music\.)?(?:youtube\.com|youtu\.be|facebook\.com|fb\.watch|fb\.com|tiktok\.com|instagram\.com|instagr\.am)\//i.test(
+    trimmed
+  );
+}
+
+function normalizeUrlInput(value: string): string {
+  const trimmed = value.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+}
+
 export default function App() {
   const [urlInput, setUrlInput] = useState('');
   const [platformFilter, setPlatformFilter] = useState<PlatformFilter>('auto');
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [isSearching, setIsSearching] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [analyzedVideo, setAnalyzedVideo] = useState<AnalyzedVideo | null>(null);
+  const [inspectorInitialMode, setInspectorInitialMode] = useState<FormatMode>('video');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<YouTubeSearchResult[] | null>(null);
+  const [selectingResult, setSelectingResult] = useState<{
+    id: string;
+    mode: FormatMode;
+  } | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [history, setHistory] = useState<DownloadHistoryItem[]>(() => {
     try {
@@ -80,6 +104,8 @@ export default function App() {
   const [studioImgError, setStudioImgError] = useState(false);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const inspectorRef = useRef<HTMLDivElement>(null);
+  const isUrlMode = looksLikeUrl(urlInput);
 
   useEffect(() => {
     try {
@@ -89,10 +115,20 @@ export default function App() {
     }
   }, [history]);
 
-  async function analyzeUrl(targetUrl: string, filterOverride?: PlatformFilter) {
-    const trimmed = targetUrl.trim();
-    if (!trimmed) {
-      setErrorMsg('Cole um link público do YouTube, Facebook, TikTok ou Instagram para iniciar.');
+  async function analyzeUrl(
+    targetUrl: string,
+    filterOverride?: PlatformFilter,
+    options?: {
+      initialMode?: FormatMode;
+      keepSearchResults?: boolean;
+      scrollToInspector?: boolean;
+    }
+  ) {
+    const trimmed = normalizeUrlInput(targetUrl);
+    if (!targetUrl.trim()) {
+      setErrorMsg(
+        'Digite o nome de uma música ou vídeo, ou cole um link público do YouTube, Facebook, TikTok ou Instagram.'
+      );
       inputRef.current?.focus();
       return;
     }
@@ -100,6 +136,11 @@ export default function App() {
     setIsAnalyzing(true);
     setErrorMsg(null);
     setAnalyzedVideo(null);
+    setInspectorInitialMode(options?.initialMode ?? 'video');
+    if (!options?.keepSearchResults) {
+      setSearchResults(null);
+      setSearchQuery('');
+    }
 
     try {
       const response = await fetch('/api/analyze', {
@@ -117,6 +158,11 @@ export default function App() {
       }
 
       setAnalyzedVideo(data);
+      if (options?.scrollToInspector) {
+        setTimeout(() => {
+          inspectorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 60);
+      }
     } catch (err: unknown) {
       setErrorMsg(
         err instanceof Error ? err.message : 'Falha de conexão ao analisar o vídeo.'
@@ -126,9 +172,73 @@ export default function App() {
     }
   }
 
+  async function searchYouTube(rawQuery: string) {
+    const query = rawQuery.trim();
+    if (query.length < 2) {
+      setErrorMsg(
+        'Digite pelo menos 2 letras para pesquisar no YouTube ou cole um link público.'
+      );
+      inputRef.current?.focus();
+      return;
+    }
+
+    setIsSearching(true);
+    setErrorMsg(null);
+    setAnalyzedVideo(null);
+    setSearchQuery(query);
+    setSearchResults(null);
+
+    try {
+      const response = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
+      const data = (await response.json()) as {
+        query?: string;
+        results?: YouTubeSearchResult[];
+        error?: string;
+      };
+      if (!response.ok) {
+        throw new Error(data.error || 'Não foi possível pesquisar no YouTube agora.');
+      }
+
+      setSearchResults(Array.isArray(data.results) ? data.results : []);
+    } catch (err: unknown) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Falha de conexão ao pesquisar no YouTube.'
+      );
+    } finally {
+      setIsSearching(false);
+    }
+  }
+
+  async function handleSelectSearchResult(result: YouTubeSearchResult, mode: FormatMode) {
+    if (selectingResult || isAnalyzing) return;
+    setSelectingResult({ id: result.id, mode });
+    try {
+      await analyzeUrl(result.webpageUrl, 'youtube', {
+        initialMode: mode,
+        keepSearchResults: true,
+        scrollToInspector: true,
+      });
+    } finally {
+      setSelectingResult(null);
+    }
+  }
+
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    void analyzeUrl(urlInput);
+    const trimmed = urlInput.trim();
+    if (!trimmed) {
+      setErrorMsg(
+        'Digite o nome de uma música ou vídeo para pesquisar no YouTube, ou cole um link público.'
+      );
+      inputRef.current?.focus();
+      return;
+    }
+
+    if (looksLikeUrl(trimmed)) {
+      void analyzeUrl(trimmed);
+    } else {
+      void searchYouTube(trimmed);
+    }
   }
 
   async function handlePasteFromClipboard() {
@@ -137,8 +247,13 @@ export default function App() {
       if (navigator.clipboard && navigator.clipboard.readText) {
         const text = await navigator.clipboard.readText();
         if (text && text.trim()) {
-          setUrlInput(text.trim());
-          void analyzeUrl(text.trim());
+          const pasted = text.trim();
+          setUrlInput(pasted);
+          if (looksLikeUrl(pasted)) {
+            void analyzeUrl(pasted);
+          } else {
+            void searchYouTube(pasted);
+          }
           return;
         }
       }
@@ -304,7 +419,7 @@ export default function App() {
               Baixe vídeos do YouTube, Facebook, TikTok e Instagram em segundos.
             </h1>
             <p className="mt-3.5 sm:mt-4 max-w-2xl text-sm sm:text-base leading-relaxed text-[#94A3B8]">
-              Cole o link de qualquer vídeo ou Reel público para baixar em MP4, remover marca d&apos;água no TikTok ou extrair áudio MP3 e M4A direto no seu navegador.
+              Pesquise músicas e vídeos do YouTube pelo nome ou cole um link público para baixar em MP4, remover marca d&apos;água no TikTok ou extrair áudio MP3 e M4A com capa.
             </p>
           </div>
 
@@ -380,11 +495,13 @@ export default function App() {
                 <Search className="h-4 w-4 text-[#94A3B8] shrink-0" />
                 <input
                   ref={inputRef}
-                  type="url"
+                  type="text"
+                  inputMode="search"
+                  autoComplete="off"
                   value={urlInput}
                   onChange={(e) => setUrlInput(e.target.value)}
-                  placeholder="https://www.youtube.com/watch?v=... ou https://www.tiktok.com/..."
-                  aria-label="Link do vídeo do YouTube, Facebook, TikTok ou Instagram"
+                  placeholder="Pesquise uma música ou vídeo no YouTube ou cole um link..."
+                  aria-label="Pesquisar no YouTube ou colar link do YouTube, Facebook, TikTok ou Instagram"
                   className="w-full min-w-0 bg-transparent py-2.5 text-sm text-white placeholder-[#64748B] focus:outline-none"
                 />
                 {urlInput && (
@@ -415,7 +532,7 @@ export default function App() {
 
                 <button
                   type="submit"
-                  disabled={isAnalyzing}
+                  disabled={isAnalyzing || isSearching}
                   className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#E11D48] px-5 sm:px-6 py-3 sm:py-2.5 text-sm font-semibold text-white hover:bg-[#BE123C] disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[44px]"
                 >
                   {isAnalyzing ? (
@@ -423,10 +540,20 @@ export default function App() {
                       <Loader2 className="h-4 w-4 animate-spin" />
                       <span>Analisando...</span>
                     </>
-                  ) : (
+                  ) : isSearching ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      <span>Buscando...</span>
+                    </>
+                  ) : isUrlMode ? (
                     <>
                       <Download className="h-4 w-4" />
                       <span>Analisar Vídeo</span>
+                    </>
+                  ) : (
+                    <>
+                      <Search className="h-4 w-4" />
+                      <span>Pesquisar</span>
                     </>
                   )}
                 </button>
@@ -483,17 +610,60 @@ export default function App() {
             </div>
           )}
 
+          {/* Search Loading Skeleton */}
+          {isSearching && (
+            <div className="mt-8">
+              <div className="mb-4 space-y-2">
+                <div className="h-5 w-56 rounded bg-white/5 animate-pulse" />
+                <div className="h-3 w-72 rounded bg-white/5 animate-pulse" />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 sm:gap-6">
+                {[1, 2, 3, 4, 5, 6].map((idx) => (
+                  <div
+                    key={idx}
+                    className="overflow-hidden rounded-xl border border-white/10 bg-[#14161D] animate-pulse"
+                  >
+                    <div className="aspect-video w-full bg-white/5" />
+                    <div className="p-4 space-y-3">
+                      <div className="h-3 w-36 rounded bg-white/5" />
+                      <div className="h-4 w-5/6 rounded bg-white/5" />
+                      <div className="grid grid-cols-2 gap-2 pt-2 border-t border-white/10">
+                        <div className="h-9 rounded-lg bg-white/5" />
+                        <div className="h-9 rounded-lg bg-white/5" />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Active Analyzed Result */}
           {analyzedVideo && !isAnalyzing && (
-            <div className="mt-8">
+            <div ref={inspectorRef} className="mt-8 scroll-mt-24">
               <VideoInspector
                 video={analyzedVideo}
+                initialMode={inspectorInitialMode}
                 onDownloadComplete={handleDownloadComplete}
                 onTrySample={(platform) =>
                   handleSampleClick(SAMPLE_URLS[platform], platform)
                 }
               />
             </div>
+          )}
+
+          {/* YouTube Search Results Grid */}
+          {searchResults !== null && !isSearching && (
+            <SearchResultsGrid
+              query={searchQuery}
+              results={searchResults}
+              activeSelection={selectingResult}
+              onSelect={handleSelectSearchResult}
+              onClear={() => {
+                setSearchResults(null);
+                setSearchQuery('');
+              }}
+            />
           )}
         </section>
 

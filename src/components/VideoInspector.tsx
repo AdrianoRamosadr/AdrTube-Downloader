@@ -15,6 +15,7 @@ import type { AnalyzedVideo, FormatMode, Platform, VideoFormatOption } from '../
 
 interface VideoInspectorProps {
   video: AnalyzedVideo;
+  initialMode?: FormatMode;
   onDownloadComplete: (video: AnalyzedVideo, format: VideoFormatOption) => void;
   onTrySample?: (platform: 'tiktok' | 'facebook') => void;
 }
@@ -72,10 +73,11 @@ function formatViews(views: number | null): string | null {
 
 export function VideoInspector({
   video,
+  initialMode = 'video',
   onDownloadComplete,
   onTrySample,
 }: VideoInspectorProps) {
-  const [mode, setMode] = useState<FormatMode>('video');
+  const [mode, setMode] = useState<FormatMode>(initialMode);
   const [thumbFailed, setThumbFailed] = useState(false);
   const [activeDownloadId, setActiveDownloadId] = useState<string | null>(null);
   const [progressInfo, setProgressInfo] = useState<{
@@ -90,11 +92,12 @@ export function VideoInspector({
   const abortReasonRef = useRef<'pause' | 'cancel' | null>(null);
 
   useEffect(() => {
+    setMode(initialMode);
     setThumbFailed(false);
     setResumableState(null);
     setProgressInfo(null);
     setDownloadError(null);
-  }, [video.id, video.webpageUrl]);
+  }, [video.id, video.webpageUrl, initialMode]);
 
   const hasAudioOptions = video.audioFormats.length > 0;
   const effectiveMode: FormatMode = mode === 'audio' && hasAudioOptions ? 'audio' : 'video';

@@ -47,3 +47,14 @@ export interface DownloadHistoryItem {
   mode: FormatMode;
   timestamp: number;
 }
+
+export interface YouTubeSearchResult {
+  id: string;
+  title: string;
+  channel: string;
+  duration: string;
+  views: string | null;
+  published: string | null;
+  thumbnailUrl: string;
+  webpageUrl: string;
+}
