@@ -13,6 +13,8 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { IdleSearchHint } from './components/IdleSearchHint';
+import { SearchBarBuddies } from './components/SearchBarBuddies';
 import { SearchResultsGrid } from './components/SearchResultsGrid';
 import { VideoInspector } from './components/VideoInspector';
 import type {
@@ -103,9 +105,12 @@ export default function App() {
   });
   const [studioImgError, setStudioImgError] = useState(false);
 
+  const [isInputFocused, setIsInputFocused] = useState(false);
+
   const inputRef = useRef<HTMLInputElement>(null);
   const inspectorRef = useRef<HTMLDivElement>(null);
   const isUrlMode = looksLikeUrl(urlInput);
+  const showIdleSearchAnimation = !urlInput && !isAnalyzing && !isSearching;
 
   useEffect(() => {
     try {
@@ -487,23 +492,50 @@ export default function App() {
               </div>
             </div>
 
-            <form
-              onSubmit={handleSubmit}
-              className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3 rounded-xl border border-white/10 bg-[#14161D] p-2.5 focus-within:border-[#E11D48] transition-colors"
-            >
-              <div className="flex flex-1 items-center gap-2.5 sm:gap-3 px-2 min-w-0">
-                <Search className="h-4 w-4 text-[#94A3B8] shrink-0" />
-                <input
-                  ref={inputRef}
-                  type="text"
-                  inputMode="search"
-                  autoComplete="off"
-                  value={urlInput}
-                  onChange={(e) => setUrlInput(e.target.value)}
-                  placeholder="Pesquise uma música ou vídeo no YouTube ou cole um link..."
-                  aria-label="Pesquisar no YouTube ou colar link do YouTube, Facebook, TikTok ou Instagram"
-                  className="w-full min-w-0 bg-transparent py-2.5 text-sm text-white placeholder-[#64748B] focus:outline-none"
+            <div className="relative">
+              <SearchBarBuddies active={showIdleSearchAnimation} />
+              <form
+                onSubmit={handleSubmit}
+                className="relative overflow-hidden flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 sm:gap-3 rounded-xl border border-white/10 bg-[#14161D] p-2.5 focus-within:border-[#E11D48] transition-colors"
+              >
+              {showIdleSearchAnimation && (
+                <span
+                  aria-hidden="true"
+                  className="idle-bar-glint pointer-events-none absolute inset-x-0 bottom-0 h-px"
                 />
+              )}
+
+              <div className="flex flex-1 items-center gap-2.5 sm:gap-3 px-2 min-w-0">
+                <Search
+                  className={`h-4 w-4 shrink-0 transition-colors duration-200 ${
+                    showIdleSearchAnimation
+                      ? 'idle-search-peek text-[#E11D48]/85'
+                      : 'text-[#94A3B8]'
+                  }`}
+                />
+                <div className="relative flex-1 min-w-0">
+                  <IdleSearchHint
+                    active={showIdleSearchAnimation}
+                    dimmed={isInputFocused}
+                  />
+                  <input
+                    ref={inputRef}
+                    type="text"
+                    inputMode="search"
+                    autoComplete="off"
+                    value={urlInput}
+                    onFocus={() => setIsInputFocused(true)}
+                    onBlur={() => setIsInputFocused(false)}
+                    onChange={(e) => setUrlInput(e.target.value)}
+                    placeholder={
+                      showIdleSearchAnimation
+                        ? ''
+                        : 'Pesquise uma música ou vídeo no YouTube ou cole um link...'
+                    }
+                    aria-label="Pesquisar no YouTube ou colar link do YouTube, Facebook, TikTok ou Instagram"
+                    className="relative z-10 w-full min-w-0 bg-transparent py-2.5 text-sm text-white placeholder-[#64748B] focus:outline-none"
+                  />
+                </div>
                 {urlInput && (
                   <button
                     type="button"
@@ -558,7 +590,8 @@ export default function App() {
                   )}
                 </button>
               </div>
-            </form>
+              </form>
+            </div>
           </div>
 
           {/* Error Feedback */}

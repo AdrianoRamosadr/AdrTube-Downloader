@@ -88,6 +88,38 @@ function getDirectorySizeBytes(dirPath: string): number {
   return total;
 }
 
+function createIsolatedTmpDir(prefix: string): string {
+  const tmpBase = path.resolve(os.tmpdir());
+  const dir = path.resolve(tmpBase, `${prefix}-${crypto.randomUUID()}`);
+  if (!dir.startsWith(tmpBase + path.sep)) {
+    throw new Error('Erro interno ao alocar diretório temporário.');
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  activeJobDirs.add(dir);
+  return dir;
+}
+
+function removeIsolatedTmpDir(dir: string | null): void {
+  if (!dir) return;
+  activeJobDirs.delete(dir);
+  try {
+    if (fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  } catch {
+    // ignore cleanup failure
+  }
+}
+
+function buildChildEnvWithTmp(tmpDir: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    TMPDIR: tmpDir,
+    TEMP: tmpDir,
+    TMP: tmpDir,
+  };
+}
+
 function cleanupOrphanTmpFiles(aggressive = false): void {
   try {
     const tmpBase = path.resolve(os.tmpdir());
@@ -95,23 +127,29 @@ function cleanupOrphanTmpFiles(aggressive = false): void {
     const entries = fs.readdirSync(tmpBase, { withFileTypes: true });
     for (const entry of entries) {
       const name = entry.name;
-      const isAdrJobDir = entry.isDirectory() && name.startsWith('adrtube-') && name !== 'adrtube-dl-cache';
-      const isAdrCookieFile = entry.isFile() && name.startsWith('adrtube-cookies-') && name.endsWith('.txt');
+      const isAdrJobDir =
+        entry.isDirectory() && name.startsWith('adrtube-') && name !== 'adrtube-dl-cache';
+      // Standalone yt-dlp (PyInstaller onefile) extracts ~60MB _MEI* folders into /tmp and leaks them on timeout/crash
+      const isPyInstallerDir = entry.isDirectory() && name.startsWith('_MEI');
+      const isAdrCookieFile =
+        entry.isFile() && name.startsWith('adrtube-cookies-') && name.endsWith('.txt');
       const isPartialBinary =
         entry.isFile() &&
         ((name.startsWith(`${YTDLP_FILENAME}.`) && name.length > YTDLP_FILENAME.length + 1) ||
           (name.startsWith('ffmpeg.') && name.length > 7) ||
           (name.startsWith('ffmpeg.exe.') && name.length > 11));
 
-      if (!isAdrJobDir && !isAdrCookieFile && !isPartialBinary) continue;
+      if (!isAdrJobDir && !isPyInstallerDir && !isAdrCookieFile && !isPartialBinary) continue;
 
       const fullPath = path.resolve(tmpBase, name);
       if (!fullPath.startsWith(tmpBase + path.sep)) continue;
       if (isAdrJobDir && activeJobDirs.has(fullPath)) continue;
+      if (isPyInstallerDir && pendingExtractions.size > 0 && !aggressive) continue;
 
       try {
         const st = fs.statSync(fullPath);
-        if (aggressive || now - st.mtimeMs > ORPHAN_TMP_AGE_MS) {
+        const maxAge = isPyInstallerDir ? 2 * 60 * 1000 : ORPHAN_TMP_AGE_MS;
+        if (aggressive || now - st.mtimeMs > maxAge) {
           fs.rmSync(fullPath, { recursive: true, force: true });
         }
       } catch {
@@ -513,6 +551,33 @@ function isAllowedThumbnailHost(hostname: string): boolean {
     h === 'img.youtube.com' ||
     h.endsWith('.ytimg.com')
   );
+}
+
+function isAllowedStreamHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  if (!h || h === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')) {
+    return false;
+  }
+  return (
+    isAllowedMediaCdnHost(h) ||
+    h.endsWith('.googlevideo.com') ||
+    h.endsWith('.youtube.com') ||
+    h.endsWith('.akamaihd.net') ||
+    h.endsWith('.musical.ly')
+  );
+}
+
+function isSafeResolvedStreamUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 8192) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+    return isAllowedStreamHost(parsed.hostname) ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
 }
 
 function isSafeDirectCdnUrl(rawUrl: unknown): string | null {
@@ -1280,6 +1345,7 @@ export function createApiApp(): Express {
 
       const runAnalyze = async (extraArgs: string[] = []) => {
         const envCtx = getExtractorEnvArgs();
+        const analyzeTmpDir = createIsolatedTmpDir('adrtube-anl');
         lastCookieFormatInvalid = envCtx.cookieFormatInvalid;
         lastHasCookies = envCtx.hasCookies;
         try {
@@ -1299,10 +1365,12 @@ export function createApiApp(): Express {
           const { stdout } = await execFileAsync(binary, baseArgs, {
             timeout: 30000,
             maxBuffer: 15 * 1024 * 1024,
+            env: buildChildEnvWithTmp(analyzeTmpDir),
           });
           return { info: JSON.parse(stdout) as RawYtDlpInfo, hasCookies: envCtx.hasCookies };
         } finally {
           envCtx.cleanup();
+          removeIsolatedTmpDir(analyzeTmpDir);
         }
       };
 
@@ -1825,6 +1893,7 @@ export function createApiApp(): Express {
   };
 
   app.get('/api/download', async (req: Request, res: Response) => {
+    let enospcZeroDiskRetry: (() => Promise<boolean>) | null = null;
     try {
       const { url, platform } = validateAndClassifyUrl(req.query.url);
       const mode = req.query.mode === 'audio' ? 'audio' : 'video';
@@ -1863,12 +1932,251 @@ export function createApiApp(): Express {
 
       let prepared = readCachedMedia(cacheDir);
 
+      const tryZeroDiskStream = async (
+        binary: string,
+        ffmpegPath: string | undefined,
+        streamMode: 'video' | 'audio'
+      ): Promise<boolean> => {
+        const envCtx = getExtractorEnvArgs();
+        const resolveTmpDir = createIsolatedTmpDir('adrtube-url');
+        try {
+          const resolveArgs: string[] = [
+            '-g',
+            '--no-playlist',
+            '--no-warnings',
+            '--no-cache-dir',
+            '--no-check-certificates',
+            '--js-runtimes',
+            `node:${process.execPath}`,
+            ...envCtx.args,
+            '-f',
+            safeSelector,
+          ];
+          if (streamMode === 'video') {
+            resolveArgs.push('-S', 'ext:mp4:m4a');
+          }
+          resolveArgs.push('--', url);
+
+          const { stdout } = await execFileAsync(binary, resolveArgs, {
+            timeout: 22000,
+            maxBuffer: 2 * 1024 * 1024,
+            env: buildChildEnvWithTmp(resolveTmpDir),
+          });
+
+          const safeUrls = stdout
+            .split(/\r?\n/)
+            .map((line) => isSafeResolvedStreamUrl(line))
+            .filter((u): u is string => Boolean(u));
+
+          if (safeUrls.length === 0) {
+            return false;
+          }
+
+          // Case 1: single progressive video or direct audio stream -> proxy directly (0 MB /tmp!)
+          if (safeUrls.length === 1 && (streamMode === 'video' || rawExt !== 'mp3')) {
+            const upstreamHeaders: Record<string, string> = {
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            };
+            if (typeof req.headers.range === 'string') {
+              upstreamHeaders.Range = req.headers.range;
+            }
+            const upstream = await fetch(safeUrls[0], {
+              headers: upstreamHeaders,
+              signal: AbortSignal.timeout(20000),
+            });
+            if (!upstream.ok || !upstream.body) {
+              return false;
+            }
+
+            const upstreamType = upstream.headers.get('content-type') || '';
+            const actualExt =
+              streamMode === 'audio'
+                ? upstreamType.includes('webm')
+                  ? 'webm'
+                  : 'm4a'
+                : upstreamType.includes('webm')
+                  ? 'webm'
+                  : 'mp4';
+            const downloadName = sanitizeFilename(title, actualExt);
+            const contentType =
+              actualExt === 'm4a'
+                ? 'audio/mp4'
+                : actualExt === 'webm'
+                  ? streamMode === 'audio'
+                    ? 'audio/webm'
+                    : 'video/webm'
+                  : 'video/mp4';
+
+            res.status(upstream.status === 206 ? 206 : 200);
+            res.setHeader('Content-Type', contentType);
+            res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+            const acceptRanges = upstream.headers.get('accept-ranges') || 'bytes';
+            res.setHeader('Accept-Ranges', acceptRanges);
+            const contentLength = upstream.headers.get('content-length');
+            if (contentLength) res.setHeader('Content-Length', contentLength);
+            const contentRange = upstream.headers.get('content-range');
+            if (contentRange) res.setHeader('Content-Range', contentRange);
+            res.setHeader(
+              'Access-Control-Expose-Headers',
+              'Content-Length, Content-Range, Accept-Ranges, ETag, X-Media-Size'
+            );
+
+            const bodyStream = Readable.fromWeb(
+              upstream.body as unknown as import('node:stream/web').ReadableStream
+            );
+            bodyStream.on('error', () => {
+              if (!res.headersSent) res.status(502).end();
+              else res.destroy();
+            });
+            bodyStream.pipe(res);
+            return true;
+          }
+
+          // Case 2: separate video + audio (HD/Full HD/2K/4K) -> mux live via FFmpeg pipe:1 (0 MB /tmp!)
+          if (streamMode === 'video' && safeUrls.length >= 2 && ffmpegPath) {
+            const downloadName = sanitizeFilename(title, 'mp4');
+            res.setHeader('Content-Type', 'video/mp4');
+            res.setHeader('Accept-Ranges', 'none');
+            res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+            res.setHeader(
+              'Access-Control-Expose-Headers',
+              'Content-Length, Content-Range, Accept-Ranges, ETag, X-Media-Size'
+            );
+
+            const ff = spawn(
+              ffmpegPath,
+              [
+                '-nostdin',
+                '-loglevel',
+                'error',
+                '-protocol_whitelist',
+                'https,tls,tcp,crypto',
+                '-i',
+                safeUrls[0],
+                '-i',
+                safeUrls[1],
+                '-map',
+                '0:v:0',
+                '-map',
+                '1:a:0',
+                '-c',
+                'copy',
+                '-f',
+                'mp4',
+                '-movflags',
+                'frag_keyframe+empty_moov+default_base_moof',
+                'pipe:1',
+              ],
+              { shell: false }
+            );
+
+            res.once('close', () => {
+              if (!ff.killed) ff.kill('SIGKILL');
+            });
+
+            await new Promise<void>((resolve, reject) => {
+              let started = false;
+              ff.stdout.on('data', (chunk: Buffer) => {
+                started = true;
+                if (!res.write(chunk)) {
+                  ff.stdout.pause();
+                  res.once('drain', () => ff.stdout.resume());
+                }
+              });
+              ff.on('error', reject);
+              ff.on('close', (code) => {
+                if (code === 0 || started) {
+                  if (!res.writableEnded) res.end();
+                  resolve();
+                } else {
+                  reject(new Error(`ffmpeg stream exited with ${code}`));
+                }
+              });
+            });
+            return true;
+          }
+
+          // Case 3: zero-disk audio MP3 transcode pipe when disk is completely full
+          if (streamMode === 'audio' && rawExt === 'mp3' && ffmpegPath) {
+            const downloadName = sanitizeFilename(title, 'mp3');
+            res.setHeader('Content-Type', 'audio/mpeg');
+            res.setHeader('Accept-Ranges', 'none');
+            res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+            const ff = spawn(
+              ffmpegPath,
+              [
+                '-nostdin',
+                '-loglevel',
+                'error',
+                '-protocol_whitelist',
+                'https,tls,tcp,crypto',
+                '-i',
+                safeUrls[0],
+                '-vn',
+                '-c:a',
+                'libmp3lame',
+                '-b:a',
+                `${rawBitrate}k`,
+                '-f',
+                'mp3',
+                'pipe:1',
+              ],
+              { shell: false }
+            );
+            res.once('close', () => {
+              if (!ff.killed) ff.kill('SIGKILL');
+            });
+            ff.stdout.pipe(res);
+            await new Promise<void>((resolve) => {
+              ff.on('close', () => resolve());
+              ff.on('error', () => resolve());
+            });
+            return true;
+          }
+
+          return false;
+        } catch {
+          return false;
+        } finally {
+          envCtx.cleanup();
+          removeIsolatedTmpDir(resolveTmpDir);
+        }
+      };
+
+      enospcZeroDiskRetry = async () => {
+        const [binary, ffmpegPath] = await Promise.all([
+          ensureYtDlpBinary(),
+          ensureFfmpegBinary(),
+        ]);
+        return tryZeroDiskStream(binary, ffmpegPath, mode);
+      };
+
       if (!prepared) {
         // Free maximum /tmp space on Vercel before starting a fresh extraction
         const freeBytesBefore = getTmpFreeBytes();
-        if (IS_VERCEL || (freeBytesBefore !== null && freeBytesBefore < MIN_FREE_TMP_BYTES_FOR_DOWNLOAD)) {
+        if (
+          IS_VERCEL ||
+          (freeBytesBefore !== null && freeBytesBefore < MIN_FREE_TMP_BYTES_FOR_DOWNLOAD)
+        ) {
           cleanupOrphanTmpFiles(true);
           clearDownloadCache(cacheKey);
+        }
+
+        // On Vercel (512 MB /tmp limit) or when /tmp is tight, stream videos directly with 0 MB written to disk
+        if (
+          mode === 'video' &&
+          (IS_VERCEL || (freeBytesBefore !== null && freeBytesBefore < 180 * 1024 * 1024))
+        ) {
+          const needsFfmpeg = safeSelector.includes('+') || safeSelector.includes('bestvideo');
+          const [binary, ffmpegPath] = await Promise.all([
+            ensureYtDlpBinary(),
+            needsFfmpeg ? ensureFfmpegBinary() : Promise.resolve(detectFfmpegPath()),
+          ]);
+          const streamed = await tryZeroDiskStream(binary, ffmpegPath, 'video');
+          if (streamed || res.headersSent) {
+            return;
+          }
         }
 
         let inflight = pendingExtractions.get(cacheKey);
@@ -1888,14 +2196,8 @@ export function createApiApp(): Express {
                 needsFfmpeg ? ensureFfmpegBinary() : Promise.resolve(detectFfmpegPath()),
               ]);
 
-              const tmpBase = path.resolve(os.tmpdir());
-              const jobDir = path.resolve(tmpBase, `adrtube-${crypto.randomUUID()}`);
-              if (!jobDir.startsWith(tmpBase + path.sep)) {
-                throw new Error('Erro interno ao alocar diretório temporário.');
-              }
-              fs.mkdirSync(jobDir, { recursive: true });
+              const jobDir = createIsolatedTmpDir('adrtube');
               jobWorkDir = jobDir;
-              activeJobDirs.add(jobDir);
 
               const outputTemplate = path.join(jobDir, 'media.%(ext)s');
               const envCtx = getExtractorEnvArgs();
@@ -1943,7 +2245,10 @@ export function createApiApp(): Express {
 
               args.push('-o', outputTemplate, '--', url);
 
-              const child = spawn(binary, args, { shell: false });
+              const child = spawn(binary, args, {
+                shell: false,
+                env: buildChildEnvWithTmp(jobDir),
+              });
               let stderrLog = '';
               child.stderr.on('data', (chunk: Buffer) => {
                 if (stderrLog.length < 4000) {
@@ -1966,9 +2271,11 @@ export function createApiApp(): Express {
                 if (isNoSpaceError(stderrLog) || isNoSpaceError(ytDlpErr)) {
                   clearDownloadCache();
                   cleanupOrphanTmpFiles(true);
-                  throw new Error(
+                  const err = new Error(
                     'O servidor ficou sem espaço temporário para concluir este download (limite da hospedagem). Tente uma qualidade menor (como 480p ou 720p) ou baixe em áudio.'
                   );
+                  (err as { code?: string }).code = 'ENOSPC';
+                  throw err;
                 }
 
                 if (platform === 'youtube') {
@@ -2219,6 +2526,16 @@ export function createApiApp(): Express {
       if (isNoSpaceError(err)) {
         clearDownloadCache();
         cleanupOrphanTmpFiles(true);
+        if (!res.headersSent && enospcZeroDiskRetry) {
+          try {
+            const streamed = await enospcZeroDiskRetry();
+            if (streamed || res.headersSent) {
+              return;
+            }
+          } catch {
+            // fall through to clear 507 message
+          }
+        }
       }
       if (!res.headersSent) {
         const noSpace = isNoSpaceError(err);
