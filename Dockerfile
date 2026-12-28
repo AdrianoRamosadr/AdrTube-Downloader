@@ -4,6 +4,8 @@ WORKDIR /app
 
 COPY package.json bun.lock* package-lock.json* ./
 ENV YOUTUBE_DL_SKIP_DOWNLOAD=true
+# The build stage has no python3; the runtime stage installs it.
+ENV YOUTUBE_DL_SKIP_PYTHON_CHECK=1
 RUN npm install --no-audit --no-fund
 
 COPY index.html tsconfig.json vite.config.ts ./
