@@ -120,6 +120,35 @@ export default function App() {
     }
   }, [history]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const origin = window.location.origin;
+    const canonicalUrl = `${origin}${window.location.pathname}`;
+    const absoluteOgImage = `${origin}/og-image.jpg`;
+
+    let canonicalLink = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (!canonicalLink) {
+      canonicalLink = document.createElement('link');
+      canonicalLink.rel = 'canonical';
+      document.head.appendChild(canonicalLink);
+    }
+    canonicalLink.href = canonicalUrl;
+
+    const setMeta = (selector: string, attr: 'property' | 'name', key: string, content: string) => {
+      let meta = document.querySelector<HTMLMetaElement>(selector);
+      if (!meta) {
+        meta = document.createElement('meta');
+        meta.setAttribute(attr, key);
+        document.head.appendChild(meta);
+      }
+      meta.content = content;
+    };
+
+    setMeta('meta[property="og:url"]', 'property', 'og:url', canonicalUrl);
+    setMeta('meta[property="og:image"]', 'property', 'og:image', absoluteOgImage);
+    setMeta('meta[name="twitter:image"]', 'name', 'twitter:image', absoluteOgImage);
+  }, []);
+
   async function analyzeUrl(
     targetUrl: string,
     filterOverride?: PlatformFilter,
@@ -811,7 +840,7 @@ export default function App() {
                   Vídeos em MP4, Full HD e Áudio MP3 / M4A
                 </h3>
                 <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
-                  Suporte a links <span className="font-mono text-white/80">youtube.com</span> e <span className="font-mono text-white/80">youtu.be</span> com suporte a cookies autenticados no servidor para baixar vídeos ou extrair apenas o áudio.
+                  Suporte a links <span className="font-mono text-white/80">youtube.com</span> e <span className="font-mono text-white/80">youtu.be</span> e pesquisa integrada pelo nome para baixar vídeos em HD ou extrair apenas o áudio com capa.
                 </p>
               </div>
 
@@ -918,7 +947,11 @@ export default function App() {
                   {!studioImgError ? (
                     <img
                       src="/src/assets/images/studio_media_desk_1797514281874.jpg"
-                      alt="Estação de edição e mídia do AdrTube Downloader"
+                      alt="Estação de edição e reprodução de vídeo usada para ilustrar o AdrTube Downloader"
+                      width={1376}
+                      height={768}
+                      loading="lazy"
+                      decoding="async"
                       referrerPolicy="no-referrer"
                       onError={() => setStudioImgError(true)}
                       className="h-full w-full object-cover"
@@ -936,9 +969,66 @@ export default function App() {
             </div>
           </div>
         </section>
+        {/* FAQ Section matching JSON-LD FAQPage */}
+        <section id="perguntas-frequentes" className="border-t border-white/10 py-12 sm:py-16">
+          <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
+            <div className="max-w-2xl">
+              <h2 className="font-display text-xl sm:text-2xl font-bold tracking-tight text-white">
+                Perguntas frequentes
+              </h2>
+              <p className="mt-2 text-sm leading-relaxed text-[#94A3B8]">
+                Respostas rápidas sobre formatos, uso gratuito e privacidade no AdrTube Downloader.
+              </p>
+            </div>
+
+            <div className="mt-6 grid grid-cols-1 md:grid-cols-2 gap-4">
+              <details className="group rounded-xl border border-white/10 bg-[#14161D] p-5 open:border-white/20">
+                <summary className="cursor-pointer list-none font-display text-sm sm:text-base font-semibold text-white flex items-center justify-between gap-4">
+                  <span>O AdrTube Downloader é gratuito?</span>
+                  <span aria-hidden="true" className="text-[#E11D48] font-mono text-base transition-transform group-open:rotate-45">+</span>
+                </summary>
+                <p className="mt-3 text-sm leading-relaxed text-[#94A3B8]">
+                  Sim. O AdrTube Downloader é gratuito, não exige cadastro e funciona diretamente no navegador do celular ou do computador.
+                </p>
+              </details>
+
+              <details className="group rounded-xl border border-white/10 bg-[#14161D] p-5 open:border-white/20">
+                <summary className="cursor-pointer list-none font-display text-sm sm:text-base font-semibold text-white flex items-center justify-between gap-4">
+                  <span>Quais plataformas e formatos são suportados?</span>
+                  <span aria-hidden="true" className="text-[#E11D48] font-mono text-base transition-transform group-open:rotate-45">+</span>
+                </summary>
+                <p className="mt-3 text-sm leading-relaxed text-[#94A3B8]">
+                  Você pode pesquisar vídeos no YouTube ou colar links públicos do YouTube, Facebook, TikTok e Instagram para baixar vídeo em MP4 (até HD/Full HD quando disponível) ou extrair áudio em MP3 e M4A com capa.
+                </p>
+              </details>
+
+              <details className="group rounded-xl border border-white/10 bg-[#14161D] p-5 open:border-white/20">
+                <summary className="cursor-pointer list-none font-display text-sm sm:text-base font-semibold text-white flex items-center justify-between gap-4">
+                  <span>É possível baixar vídeos do TikTok sem marca d&apos;água?</span>
+                  <span aria-hidden="true" className="text-[#E11D48] font-mono text-base transition-transform group-open:rotate-45">+</span>
+                </summary>
+                <p className="mt-3 text-sm leading-relaxed text-[#94A3B8]">
+                  Sim. Ao colar um link público do TikTok, o AdrTube Downloader oferece opções limpas em MP4 sem marca d&apos;água e também permite extrair apenas o áudio original.
+                </p>
+              </details>
+
+              <details className="group rounded-xl border border-white/10 bg-[#14161D] p-5 open:border-white/20">
+                <summary className="cursor-pointer list-none font-display text-sm sm:text-base font-semibold text-white flex items-center justify-between gap-4">
+                  <span>Os vídeos baixados ficam salvos no servidor?</span>
+                  <span aria-hidden="true" className="text-[#E11D48] font-mono text-base transition-transform group-open:rotate-45">+</span>
+                </summary>
+                <p className="mt-3 text-sm leading-relaxed text-[#94A3B8]">
+                  Não. Não mantemos biblioteca de vídeos nem exigimos conta. O histórico recente exibido na página fica salvo apenas localmente no seu próprio navegador e pode ser apagado quando você quiser.
+                </p>
+              </details>
+            </div>
+          </div>
+        </section>
+
         {/* Privacy, Terms & Transparency Section for AdSense Review */}
         <section id="privacidade" className="border-t border-white/10 py-12 sm:py-16">
           <div className="mx-auto max-w-[1200px] px-4 sm:px-6">
+            <h2 className="sr-only">Transparência, privacidade e termos de uso</h2>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
               <div className="rounded-xl border border-white/10 bg-[#14161D] p-5 sm:p-6">
                 <h3 className="font-display text-base font-semibold text-white">
@@ -992,6 +1082,9 @@ export default function App() {
             </a>
             <a href="#como-usar" className="hover:text-white transition-colors whitespace-nowrap">
               Como Usar
+            </a>
+            <a href="#perguntas-frequentes" className="hover:text-white transition-colors whitespace-nowrap">
+              Perguntas
             </a>
             <a href="#privacidade" className="hover:text-white transition-colors whitespace-nowrap">
               Privacidade

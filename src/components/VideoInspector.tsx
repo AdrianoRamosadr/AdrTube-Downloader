@@ -37,6 +37,36 @@ const PLATFORM_LABELS: Record<Platform, string> = {
   instagram: 'Instagram',
 };
 
+// Above 180 MB, avoid buffering the whole video in JS RAM (chunks[] + Blob = ~2x RAM)
+// so 1 GB+ long videos never crash browser tabs on mobile or desktop.
+const LARGE_FILE_STREAM_THRESHOLD_BYTES = 180 * 1024 * 1024;
+
+interface FileSystemWritableLike {
+  write: (data: Uint8Array) => Promise<void>;
+  close: () => Promise<void>;
+  abort?: () => Promise<void>;
+}
+
+interface FileSystemFileHandleLike {
+  createWritable: () => Promise<FileSystemWritableLike>;
+}
+
+function getSaveFilePicker():
+  | ((opts: {
+      suggestedName: string;
+      types?: Array<{ description: string; accept: Record<string, string[]> }>;
+    }) => Promise<FileSystemFileHandleLike>)
+  | null {
+  if (typeof window === 'undefined') return null;
+  const picker = (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker;
+  return typeof picker === 'function'
+    ? (picker as (opts: {
+        suggestedName: string;
+        types?: Array<{ description: string; accept: Record<string, string[]> }>;
+      }) => Promise<FileSystemFileHandleLike>)
+    : null;
+}
+
 function formatBytes(bytes: number | null): string {
   if (!bytes || bytes <= 0) return 'Automático';
   const mb = bytes / (1024 * 1024);
@@ -84,7 +114,7 @@ export function VideoInspector({
     loadedBytes: number;
     totalBytes: number | null;
     speedBps: number | null;
-    phase: 'preparing' | 'streaming' | 'done';
+    phase: 'preparing' | 'streaming' | 'done' | 'native';
   } | null>(null);
   const [resumableState, setResumableState] = useState<ResumableDownloadState | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -118,6 +148,10 @@ export function VideoInspector({
     if (format.bitrate) {
       params.set('bitrate', format.bitrate);
     }
+    const heightMatch = /^(\d{3,4})p$/i.exec(format.resolution.trim());
+    if (format.mode === 'video' && heightMatch) {
+      params.set('height', heightMatch[1]);
+    }
     return `/api/download?${params.toString()}`;
   }
 
@@ -126,6 +160,74 @@ export function VideoInspector({
     resume?: ResumableDownloadState
   ) {
     if (activeDownloadId) return;
+
+    const isLargeFile =
+      !resume &&
+      format.filesizeBytes !== null &&
+      format.filesizeBytes >= LARGE_FILE_STREAM_THRESHOLD_BYTES;
+
+    const safeBaseName =
+      video.title
+        .replace(/[\\/:*?"<>|]/g, '')
+        .trim()
+        .slice(0, 72) || 'AdrTube_Video';
+
+    let fileWritable: FileSystemWritableLike | null = null;
+    if (isLargeFile) {
+      const savePicker = getSaveFilePicker();
+      if (savePicker) {
+        try {
+          const suggestedExt = format.ext === 'webm' ? 'webm' : format.ext === 'm4a' ? 'm4a' : format.ext === 'mp3' ? 'mp3' : 'mp4';
+          const acceptMime =
+            suggestedExt === 'mp3'
+              ? 'audio/mpeg'
+              : suggestedExt === 'm4a'
+                ? 'audio/mp4'
+                : suggestedExt === 'webm'
+                  ? 'video/webm'
+                  : 'video/mp4';
+          const handle = await savePicker({
+            suggestedName: `${safeBaseName}.${suggestedExt}`,
+            types: [
+              {
+                description: 'Arquivo de mídia',
+                accept: { [acceptMime]: [`.${suggestedExt}`] },
+              },
+            ],
+          });
+          fileWritable = await handle.createWritable();
+        } catch (pickerErr) {
+          if (pickerErr instanceof DOMException && pickerErr.name === 'AbortError') {
+            return;
+          }
+          // Fall through to native browser download if File System Access API fails
+          fileWritable = null;
+        }
+      }
+
+      if (!fileWritable) {
+        // Mobile / Safari / Firefox: hand off straight to the browser's native download manager
+        // so 1 GB+ videos stream directly to storage with 0 MB JS RAM.
+        setDownloadError(null);
+        setResumableState(null);
+        const targetUrl = format.directUrl || buildProxyUrl(format);
+        const anchor = document.createElement('a');
+        anchor.href = targetUrl;
+        anchor.download = `${safeBaseName}.${format.ext}`;
+        anchor.rel = 'noopener noreferrer';
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setProgressInfo({
+          loadedBytes: format.filesizeBytes ?? 0,
+          totalBytes: format.filesizeBytes,
+          speedBps: null,
+          phase: 'native',
+        });
+        onDownloadComplete(video, format);
+        return;
+      }
+    }
 
     const controller = new AbortController();
     abortReasonRef.current = null;
@@ -203,12 +305,56 @@ export function VideoInspector({
       }
 
       if (!response.ok) {
-        let errMessage = 'Não foi possível concluir o download deste formato.';
+        let errMessage = '';
+        const vercelError = response.headers.get('x-vercel-error')?.trim() || '';
         try {
-          const data = (await response.json()) as { error?: string };
-          if (data.error) errMessage = data.error;
+          const rawBody = (await response.text()).trim();
+          if (rawBody) {
+            try {
+              const data = JSON.parse(rawBody) as { error?: string; message?: string };
+              if (data.error) {
+                errMessage = data.error;
+              } else if (data.message) {
+                errMessage = data.message;
+              }
+            } catch {
+              const knownCode = /FUNCTION_RESPONSE_PAYLOAD_TOO_LARGE|FUNCTION_INVOCATION_TIMEOUT|FUNCTION_INVOCATION_FAILED|PAYLOAD_TOO_LARGE|GATEWAY_TIMEOUT/i.exec(
+                rawBody
+              );
+              if (knownCode) {
+                const code = knownCode[0].toUpperCase();
+                if (code.includes('TIMEOUT')) {
+                  errMessage =
+                    'O servidor demorou mais que o limite da hospedagem para processar este vídeo. Tente uma qualidade menor (como 720p/480p) ou baixe em áudio.';
+                } else if (code.includes('PAYLOAD_TOO_LARGE')) {
+                  errMessage =
+                    'O arquivo excedeu o limite de resposta da hospedagem. Tente uma qualidade menor ou baixe em áudio.';
+                } else {
+                  errMessage = `Falha no servidor da hospedagem (${code}). Tente novamente ou escolha uma qualidade menor.`;
+                }
+              } else if (rawBody.length <= 240 && !rawBody.startsWith('<')) {
+                errMessage = rawBody;
+              }
+            }
+          }
         } catch {
-          // keep default
+          // ignore body read error
+        }
+
+        if (!errMessage && vercelError) {
+          if (/TIMEOUT/i.test(vercelError)) {
+            errMessage =
+              'O tempo limite do servidor foi atingido para este formato. Tente uma qualidade menor (720p/480p) ou áudio.';
+          } else if (/PAYLOAD_TOO_LARGE/i.test(vercelError)) {
+            errMessage =
+              'O arquivo excedeu o limite de resposta da hospedagem. Tente uma qualidade menor ou áudio.';
+          } else {
+            errMessage = `Falha no servidor da hospedagem (${vercelError}). Tente novamente ou escolha uma qualidade menor.`;
+          }
+        }
+
+        if (!errMessage) {
+          errMessage = `Não foi possível concluir o download deste formato (HTTP ${response.status}). Tente novamente ou escolha uma qualidade menor.`;
         }
         throw new Error(errMessage);
       }
@@ -229,12 +375,18 @@ export function VideoInspector({
       const headerLength = response.headers.get('Content-Length');
       const mediaSizeHeader = response.headers.get('X-Media-Size');
 
+      let exactExpectedBytes: number | null = null;
       if (rangeTotalMatch) {
-        totalBytes = Number(rangeTotalMatch[1]);
-      } else if (mediaSizeHeader && Number(mediaSizeHeader) > 0) {
-        totalBytes = Number(mediaSizeHeader);
+        const total = Number(rangeTotalMatch[1]);
+        totalBytes = total;
+        exactExpectedBytes = total;
       } else if (headerLength && Number(headerLength) > 0) {
-        totalBytes = loadedBytes + Number(headerLength);
+        const exact = loadedBytes + Number(headerLength);
+        totalBytes = exact;
+        exactExpectedBytes = exact;
+      } else if (mediaSizeHeader && Number(mediaSizeHeader) > 0) {
+        // X-Media-Size on chunked zero-disk streams is an estimate for progress UI only
+        totalBytes = Number(mediaSizeHeader);
       }
 
       if (!response.body) {
@@ -250,7 +402,11 @@ export function VideoInspector({
         const { done, value } = await reader.read();
         if (done) break;
         if (value) {
-          chunks.push(value);
+          if (fileWritable) {
+            await fileWritable.write(value);
+          } else {
+            chunks.push(value);
+          }
           loadedBytes += value.byteLength;
           sampleBytes += value.byteLength;
 
@@ -276,27 +432,56 @@ export function VideoInspector({
         }
       }
 
-      const mimeType =
-        format.ext === 'mp3'
-          ? 'audio/mpeg'
-          : format.ext === 'm4a'
-            ? 'audio/mp4'
-            : 'video/mp4';
-      const blob = new Blob(chunks as BlobPart[], { type: mimeType });
-      const blobUrl = URL.createObjectURL(blob);
+      if (loadedBytes <= 0) {
+        throw new Error(
+          'O servidor retornou um arquivo vazio. Tente novamente ou escolha outra qualidade.'
+        );
+      }
 
-      const safeBase =
-        video.title
-          .replace(/[\\/:*?"<>|]/g, '')
-          .trim()
-          .slice(0, 72) || 'AdrTube_Video';
-      const anchor = document.createElement('a');
-      anchor.href = blobUrl;
-      anchor.download = `${safeBase}.${format.ext}`;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+      if (exactExpectedBytes !== null && loadedBytes < exactExpectedBytes) {
+        throw new Error(
+          `Transferência incompleta (${formatBytes(loadedBytes)} de ${formatBytes(exactExpectedBytes)}).`
+        );
+      }
+
+      if (fileWritable) {
+        await fileWritable.close();
+        fileWritable = null;
+      } else {
+        const respContentType = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() || '';
+        const respOutputExt = response.headers.get('X-Output-Ext')?.trim().toLowerCase() || '';
+        const disposition = response.headers.get('Content-Disposition') || '';
+        const dispExtMatch = /filename="[^"]*\.([a-z0-9]{2,5})"/i.exec(disposition);
+
+        const resolvedExt =
+          respOutputExt === 'webm' || respOutputExt === 'mp4' || respOutputExt === 'mp3' || respOutputExt === 'm4a'
+            ? respOutputExt
+            : dispExtMatch
+              ? dispExtMatch[1].toLowerCase()
+              : respContentType === 'video/webm'
+                ? 'webm'
+                : format.ext;
+
+        const mimeType =
+          resolvedExt === 'mp3'
+            ? 'audio/mpeg'
+            : resolvedExt === 'm4a'
+              ? 'audio/mp4'
+              : resolvedExt === 'webm'
+                ? 'video/webm'
+                : 'video/mp4';
+        const blob = new Blob(chunks as BlobPart[], { type: mimeType });
+        chunks.length = 0;
+        const blobUrl = URL.createObjectURL(blob);
+
+        const anchor = document.createElement('a');
+        anchor.href = blobUrl;
+        anchor.download = `${safeBaseName}.${resolvedExt}`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+      }
 
       setResumableState(null);
       setProgressInfo({
@@ -307,13 +492,26 @@ export function VideoInspector({
       });
       onDownloadComplete(video, format);
     } catch (err: unknown) {
+      if (fileWritable) {
+        try {
+          if (typeof fileWritable.abort === 'function') {
+            await fileWritable.abort();
+          } else {
+            await fileWritable.close();
+          }
+        } catch {
+          // ignore writable cleanup failure
+        }
+        fileWritable = null;
+      }
+
       const isAbort = err instanceof DOMException && err.name === 'AbortError';
 
       if (isAbort && abortReasonRef.current === 'cancel') {
         setResumableState(null);
         setProgressInfo(null);
         setDownloadError('Download cancelado.');
-      } else if (isAbort && abortReasonRef.current === 'pause' && loadedBytes > 0) {
+      } else if (!isLargeFile && isAbort && abortReasonRef.current === 'pause' && loadedBytes > 0) {
         setResumableState({
           format,
           chunks,
@@ -324,7 +522,7 @@ export function VideoInspector({
           reason: 'paused',
         });
         setProgressInfo(null);
-      } else if (loadedBytes > 0) {
+      } else if (!isLargeFile && loadedBytes > 0) {
         setResumableState({
           format,
           chunks,
@@ -555,12 +753,21 @@ export function VideoInspector({
                             <span>Capa incluída</span>
                           </>
                         ) : (
-                          format.needsMerge && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span>Áudio integrado</span>
-                            </>
-                          )
+                          <>
+                            {format.needsMerge && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Áudio integrado</span>
+                              </>
+                            )}
+                            {format.filesizeBytes !== null &&
+                              format.filesizeBytes >= LARGE_FILE_STREAM_THRESHOLD_BYTES && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>Direto no disco</span>
+                                </>
+                              )}
+                          </>
                         )}
                       </div>
 
@@ -590,7 +797,9 @@ export function VideoInspector({
                               </span>
                             )}
                           </span>
-                          {progressInfo?.phase === 'streaming' && (
+                          {progressInfo?.phase === 'streaming' &&
+                            (format.filesizeBytes === null ||
+                              format.filesizeBytes < LARGE_FILE_STREAM_THRESHOLD_BYTES) && (
                             <button
                               type="button"
                               onClick={handlePauseDownload}
@@ -651,7 +860,10 @@ export function VideoInspector({
             )}
           </div>
 
-          {(downloadError || resumableState?.reason === 'paused' || progressInfo?.phase === 'done') && (
+          {(downloadError ||
+            resumableState?.reason === 'paused' ||
+            progressInfo?.phase === 'done' ||
+            progressInfo?.phase === 'native') && (
             <div className="mt-4 pt-3 border-t border-white/10">
               {downloadError && (
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-rose-300">
@@ -684,6 +896,14 @@ export function VideoInspector({
                   <Check className="h-4 w-4 shrink-0 text-emerald-400" />
                   <span>
                     Download concluído ({formatBytes(progressInfo.loadedBytes)}). Arquivo salvo no seu dispositivo.
+                  </span>
+                </div>
+              )}
+              {!downloadError && progressInfo?.phase === 'native' && (
+                <div className="flex items-center gap-2 text-xs text-emerald-300 tabular-nums">
+                  <Check className="h-4 w-4 shrink-0 text-emerald-400" />
+                  <span>
+                    Download direto iniciado no gerenciador do seu navegador (ideal para arquivos grandes de 1 GB+). Acompanhe na barra de downloads.
                   </span>
                 </div>
               )}

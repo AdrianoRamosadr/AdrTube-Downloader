@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: adrtube-downloader
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: APP_URL
+        sync: false
+      - key: YT_DLP_COOKIES
+        sync: false
+      - key: YT_DLP_PROXY
+        sync: false
